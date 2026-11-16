@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useLauncherStore } from '@/stores/launcher'
 import IconRenderer from './IconRenderer.vue'
 
@@ -18,27 +18,54 @@ withDefaults(
 )
 
 const store = useLauncherStore()
-const isOpen = ref(false)
+const rootRef = ref<HTMLElement | null>(null)
+const isHovered = ref(false)
+const isPinned = ref(false)
+
+const isOpen = computed(() => isPinned.value || isHovered.value)
+
+function togglePin() {
+  isPinned.value = !isPinned.value
+}
+
+function handleOutsideMouseDown(e: MouseEvent) {
+  if (!isPinned.value) return
+  const target = e.target as Node | null
+  if (rootRef.value && target && !rootRef.value.contains(target)) {
+    isPinned.value = false
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('mousedown', handleOutsideMouseDown)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('mousedown', handleOutsideMouseDown)
+})
 </script>
 
 <template>
   <span
+    ref="rootRef"
     class="relative inline-flex items-center align-middle select-none"
-    @mouseenter="isOpen = true"
-    @mouseleave="isOpen = false"
-    @focusin="isOpen = true"
-    @focusout="isOpen = false"
+    @mouseenter="isHovered = true"
+    @mouseleave="isHovered = false"
+    @focusin="isHovered = true"
+    @focusout="isHovered = false"
   >
     <button
       type="button"
       tabindex="-1"
       :aria-label="title || content"
-      class="inline-flex items-center justify-center w-4 h-4 rounded-full transition-colors cursor-help outline-none"
+      :aria-expanded="isOpen"
+      class="inline-flex items-center justify-center w-4 h-4 rounded-full transition-colors cursor-pointer outline-none"
       :class="
         isOpen
           ? 'text-indigo-500 bg-indigo-500/15'
           : 'text-slate-400 hover:text-indigo-500 hover:bg-indigo-500/10'
       "
+      @click.stop.prevent="togglePin"
     >
       <IconRenderer name="HelpCircle" :size="13" />
     </button>

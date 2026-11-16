@@ -16,9 +16,9 @@ pub struct SearchableItem {
     pub icon_data_url: Option<String>,
     pub keywords: Vec<String>,
     pub action_payload: String,
-    #[serde(skip)]
+    #[serde(default)]
     pub pinyin_full: String,
-    #[serde(skip)]
+    #[serde(default)]
     pub pinyin_initials: String,
 }
 

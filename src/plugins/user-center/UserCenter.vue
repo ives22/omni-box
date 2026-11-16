@@ -1843,27 +1843,21 @@ onMounted(() => {
         <div class="max-w-[660px] space-y-6 pb-4">
           <section class="space-y-4">
             <div class="flex items-center justify-between">
-              <div class="flex items-center gap-2">
+              <div class="flex items-center gap-1.5">
                 <h3
                   class="text-[13px] font-semibold"
                   :class="store.isDark ? 'text-indigo-400' : 'text-[#4E5BA6]'"
                 >
                   AI 模型与多服务商独立配置档
                 </h3>
-                <span
-                  class="text-[10.5px] px-2 py-0.5 rounded-full font-medium"
-                  :class="
-                    store.isDark
-                      ? 'bg-indigo-500/15 text-indigo-300 border border-indigo-500/30'
-                      : 'bg-indigo-50 text-indigo-600 border border-indigo-200/80'
-                  "
-                >
-                  每个服务商自动独立记忆 Endpoint / Key / Model
-                </span>
+                <HelpTooltip
+                  title="多服务商独立记忆档案"
+                  content="每个 AI 服务商（OpenAI / DeepSeek / Gemini / Claude / Ollama）各自独立保存 Endpoint、API Key 与可用模型列表，切换服务商时自动回填，不会相互覆盖。"
+                />
               </div>
               <button
                 type="button"
-                class="h-[28px] px-3 rounded-lg text-[11.5px] font-semibold flex items-center gap-1.5 transition-all"
+                class="h-[28px] px-3 rounded-lg text-[11.5px] font-semibold flex items-center gap-1.5 transition-all cursor-pointer"
                 :class="
                   store.isDark
                     ? 'bg-indigo-500/20 text-indigo-300 hover:bg-indigo-500/30 border border-indigo-500/30'
@@ -1878,11 +1872,13 @@ onMounted(() => {
 
             <div class="space-y-4 pl-3">
               <div class="flex items-center justify-between">
-                <div>
-                  <div class="text-[13px] font-medium">启用搜索框 AI 快捷问答</div>
-                  <div class="text-[11px] text-slate-400 mt-0.5">
-                    在主搜索框以 <code class="font-mono">?</code> 或 <code class="font-mono">ai </code> 开头输入，或在无本地匹配时按回车直达 AI 速问
-                  </div>
+                <div class="flex items-center gap-1.5 text-[13px] font-medium">
+                  <span>启用搜索框 AI 快捷问答</span>
+                  <HelpTooltip
+                    title="主搜索框 AI 即时速问"
+                    content="开启后，在主搜索框以 ? 或 ai 加空格开头输入问题，或在无本地匹配项时按回车，即可直接在当前面板流式获取 AI 回答。"
+                    tip="回答过程中或完成后可按 ⌘+D 无缝转入独立 AI 助手工作台继续追问。"
+                  />
                 </div>
                 <label class="relative inline-flex items-center cursor-pointer shrink-0">
                   <input
@@ -1898,11 +1894,12 @@ onMounted(() => {
               </div>
 
               <div class="flex items-center justify-between">
-                <div>
-                  <div class="text-[13px] font-medium">当前激活 AI 服务提供商</div>
-                  <div class="text-[11px] text-slate-400 mt-0.5">
-                    切换服务商会自动保存当前配置并回填目标服务商历史配置
-                  </div>
+                <div class="flex items-center gap-1.5 text-[13px] font-medium">
+                  <span>当前激活 AI 服务提供商</span>
+                  <HelpTooltip
+                    title="服务商独立配置切换"
+                    content="切换服务商时会自动保存当前填写的参数，并立即回填目标服务商历史保存过的 Endpoint、API Key 与模型 ID。"
+                  />
                 </div>
                 <select
                   :value="store.userSettings.aiProvider"
@@ -1924,11 +1921,13 @@ onMounted(() => {
               </div>
 
               <div class="flex items-center justify-between">
-                <div>
-                  <div class="text-[13px] font-medium">API Endpoint 地址</div>
-                  <div class="text-[11px] text-slate-400 mt-0.5">
-                    支持填写基础地址（如 <code class="font-mono">https://api.openai.com/v1</code>）或完整路径，底层通过 Rust 原生发包绕过 CORS
-                  </div>
+                <div class="flex items-center gap-1.5 text-[13px] font-medium">
+                  <span>API Endpoint 地址</span>
+                  <HelpTooltip
+                    title="接口地址与原生发包"
+                    content="支持填写基础地址（如 https://api.openai.com/v1）或完整对话接口路径；底层通过 Rust 原生通道直接请求，彻底绕过浏览器 CORS 跨域限制。"
+                    tip="若在「基本设置 -> 网络代理」开启了代理，AI 请求也会自动走代理通道。"
+                  />
                 </div>
                 <input
                   v-model="store.userSettings.aiBaseUrl"
@@ -1946,11 +1945,12 @@ onMounted(() => {
               </div>
 
               <div class="flex items-center justify-between">
-                <div>
-                  <div class="text-[13px] font-medium">API Key 密钥</div>
-                  <div class="text-[11px] text-slate-400 mt-0.5">
-                    仅保存在本机 SQLite 配置库中，不会上传任何第三方服务器
-                  </div>
+                <div class="flex items-center gap-1.5 text-[13px] font-medium">
+                  <span>API Key 密钥</span>
+                  <HelpTooltip
+                    title="本地密钥隐私保护"
+                    content="您的 API Key 仅保存在本机 SQLite 本地配置库中，仅在向所选服务商发起模型请求时使用，绝不会上传至任何第三方服务器。"
+                  />
                 </div>
                 <div class="relative w-[310px] shrink-0">
                   <input
@@ -1968,7 +1968,7 @@ onMounted(() => {
                   />
                   <button
                     type="button"
-                    class="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                    class="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                     :title="showAiApiKey ? '隐藏密钥' : '显示密钥'"
                     @click="showAiApiKey = !showAiApiKey"
                   >
@@ -1978,11 +1978,12 @@ onMounted(() => {
               </div>
 
               <div class="flex items-start justify-between">
-                <div class="pt-1">
-                  <div class="text-[13px] font-medium">模型名称 (Model ID)</div>
-                  <div class="text-[11px] text-slate-400 mt-0.5">
-                    可手动输入，或点击右侧「拉取列表」从服务端 <code class="font-mono">/v1/models</code> 自动同步
-                  </div>
+                <div class="flex items-center gap-1.5 pt-1.5 text-[13px] font-medium">
+                  <span>模型名称 (Model ID)</span>
+                  <HelpTooltip
+                    title="模型 ID 与服务端列表拉取"
+                    content="可直接手动输入任意模型名称（如 gpt-4o、deepseek-chat），也可点击右侧「拉取列表」从服务端 /v1/models 接口自动同步可用模型。"
+                  />
                 </div>
                 <div class="w-[310px] space-y-2 shrink-0">
                   <div class="flex items-center gap-1.5">
@@ -2002,7 +2003,7 @@ onMounted(() => {
                     <button
                       type="button"
                       :disabled="isFetchingModels"
-                      class="h-[34px] px-2.5 rounded-md border text-[11.5px] font-medium flex items-center gap-1 shrink-0 transition-colors disabled:opacity-50"
+                      class="h-[34px] px-2.5 rounded-md border text-[11.5px] font-medium flex items-center gap-1 shrink-0 transition-colors disabled:opacity-50 cursor-pointer"
                       :class="
                         store.isDark
                           ? 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
@@ -2047,13 +2048,14 @@ onMounted(() => {
 
               <!-- 采样温度与默认系统提示词 -->
               <div class="flex items-center justify-between pt-1">
-                <div>
-                  <div class="text-[13px] font-medium">
+                <div class="flex items-center gap-1.5 text-[13px] font-medium">
+                  <span>
                     采样温度 (Temperature: {{ (store.userSettings.aiTemperature ?? 0.7).toFixed(1) }})
-                  </div>
-                  <div class="text-[11px] text-slate-400 mt-0.5">
-                    越低越严谨确定（适合代码/翻译），越高越具发散创造力
-                  </div>
+                  </span>
+                  <HelpTooltip
+                    title="生成结果随机度调节"
+                    content="数值越低（如 0.1～0.3）回答越严谨确定，适合代码生成、排障与精准翻译；数值越高（如 0.8～1.2）越具发散创造力。"
+                  />
                 </div>
                 <div class="w-[310px] flex items-center gap-3 shrink-0">
                   <span class="text-[11px] font-mono text-slate-400">0.0</span>
@@ -2071,9 +2073,12 @@ onMounted(() => {
               </div>
 
               <div class="space-y-1.5 pt-1">
-                <div class="flex items-center justify-between">
+                <div class="flex items-center gap-1.5">
                   <div class="text-[13px] font-medium">全局默认系统提示词 (System Prompt)</div>
-                  <span class="text-[11px] text-slate-400">用于搜索框 AI 速问与默认助手角色</span>
+                  <HelpTooltip
+                    title="默认系统级角色设定"
+                    content="用于主搜索框 AI 快捷速问以及 AI 工作台中未指定专属角色时的默认 System Prompt 上下文。"
+                  />
                 </div>
                 <textarea
                   v-model="store.userSettings.aiSystemPrompt"

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch, nextTick, onMounted, onUnmounted } from 'vue'
+import { ref, watch, nextTick, onMounted, onUnmounted, defineAsyncComponent } from 'vue'
 import { useLauncherStore } from '@/stores/launcher'
 import { CORE_PLUGIN_ITEMS, isTauriEnv } from '@/bridge/backend'
 import { invoke } from '@tauri-apps/api/core'
@@ -7,20 +7,35 @@ import SearchBar from '@/components/SearchBar.vue'
 import HomeGridDeck from '@/components/HomeGridDeck.vue'
 import ResultList from '@/components/ResultList.vue'
 import IconRenderer from '@/components/IconRenderer.vue'
-import AiMarkdownRenderer from '@/components/AiMarkdownRenderer.vue'
 
-// Built-in Fast Micro-App Plugins
-import CalcPad from '@/plugins/calc-pad/CalcPad.vue'
-import JsonStudio from '@/plugins/json-studio/JsonStudio.vue'
-import DiffViewer from '@/plugins/diff-viewer/DiffViewer.vue'
-import Authenticator from '@/plugins/authenticator/Authenticator.vue'
-import PasswordVault from '@/plugins/password-vault/PasswordVault.vue'
-import IpStudio from '@/plugins/ip-studio/IpStudio.vue'
-import PortStudio from '@/plugins/port-studio/PortStudio.vue'
-import UnitConverter from '@/plugins/unit-converter/UnitConverter.vue'
-import UtoolsHub from '@/plugins/utools-hub/UtoolsHub.vue'
-import AiStudio from '@/plugins/ai-studio/AiStudio.vue'
-import UserCenter from '@/plugins/user-center/UserCenter.vue'
+const AiMarkdownRenderer = defineAsyncComponent(
+  () => import('@/components/AiMarkdownRenderer.vue')
+)
+
+// Built-in Fast Micro-App Plugins (Lazy-loaded for instant cold start + prewarmed on idle)
+const loadCalcPad = () => import('@/plugins/calc-pad/CalcPad.vue')
+const loadJsonStudio = () => import('@/plugins/json-studio/JsonStudio.vue')
+const loadDiffViewer = () => import('@/plugins/diff-viewer/DiffViewer.vue')
+const loadAuthenticator = () => import('@/plugins/authenticator/Authenticator.vue')
+const loadPasswordVault = () => import('@/plugins/password-vault/PasswordVault.vue')
+const loadIpStudio = () => import('@/plugins/ip-studio/IpStudio.vue')
+const loadPortStudio = () => import('@/plugins/port-studio/PortStudio.vue')
+const loadUnitConverter = () => import('@/plugins/unit-converter/UnitConverter.vue')
+const loadUtoolsHub = () => import('@/plugins/utools-hub/UtoolsHub.vue')
+const loadAiStudio = () => import('@/plugins/ai-studio/AiStudio.vue')
+const loadUserCenter = () => import('@/plugins/user-center/UserCenter.vue')
+
+const CalcPad = defineAsyncComponent(loadCalcPad)
+const JsonStudio = defineAsyncComponent(loadJsonStudio)
+const DiffViewer = defineAsyncComponent(loadDiffViewer)
+const Authenticator = defineAsyncComponent(loadAuthenticator)
+const PasswordVault = defineAsyncComponent(loadPasswordVault)
+const IpStudio = defineAsyncComponent(loadIpStudio)
+const PortStudio = defineAsyncComponent(loadPortStudio)
+const UnitConverter = defineAsyncComponent(loadUnitConverter)
+const UtoolsHub = defineAsyncComponent(loadUtoolsHub)
+const AiStudio = defineAsyncComponent(loadAiStudio)
+const UserCenter = defineAsyncComponent(loadUserCenter)
 
 interface WindowShownContext {
   hiddenMsAgo?: number
@@ -34,6 +49,7 @@ const isRecentGridExpanded = ref(false)
 const contentRef = ref<HTMLElement | null>(null)
 const searchBarRef = ref<InstanceType<typeof SearchBar> | null>(null)
 let lastEscapeHandledAt = 0
+let lastCompactSpec = ''
 
 // Synchronize native window height while keeping width (860px) and top-left position unchanged
 function syncCompactLauncherHeight(isInitial = false) {
@@ -57,12 +73,25 @@ function syncCompactLauncherHeight(isInitial = false) {
       targetHeight = baseIdleHeight
     }
 
+    const resizable = store.isDetachedWindow || isRecentGridExpanded.value
+    const maximized = store.isWindowMaximized && isRecentGridExpanded.value
+    const specKey = `${targetWidth}:${targetHeight}:${resizable}:${maximized}`
+
+    // Skip redundant native IPC + WindowServer resize if dimensions haven't changed at all!
+    if (!isInitial && specKey === lastCompactSpec) {
+      if (!store.activePluginId) {
+        searchBarRef.value?.focusActiveInput()
+      }
+      return
+    }
+    lastCompactSpec = specKey
+
     invoke('resize_window', {
       width: targetWidth,
       height: targetHeight,
-      resizable: store.isDetachedWindow || isRecentGridExpanded.value,
+      resizable,
       initPosition: isInitial,
-      maximized: store.isWindowMaximized && isRecentGridExpanded.value
+      maximized
     })
       .then(() => {
         if (!store.activePluginId) {
@@ -91,6 +120,7 @@ watch(
       return
     }
     if (newPluginId) {
+      lastCompactSpec = ''
       invoke('resize_window', {
         width: 860,
         height: 580,
@@ -419,6 +449,23 @@ onMounted(async () => {
     syncCompactLauncherHeight(true)
   }
   window.addEventListener('keydown', handleGlobalKeydown, true)
+
+  // Silently prewarm lazy-loaded workbench chunks after initial paint so opening any plugin is 0ms!
+  setTimeout(() => {
+    Promise.allSettled([
+      loadAiStudio(),
+      loadUserCenter(),
+      loadAuthenticator(),
+      loadPortStudio(),
+      loadIpStudio(),
+      loadJsonStudio(),
+      loadCalcPad(),
+      loadDiffViewer(),
+      loadPasswordVault(),
+      loadUnitConverter(),
+      loadUtoolsHub()
+    ])
+  }, 500)
 })
 
 onUnmounted(() => {

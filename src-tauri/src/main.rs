@@ -35,6 +35,8 @@ static HIDE_ON_BLUR_ENABLED: AtomicBool = AtomicBool::new(true);
 static IS_DETACHED_WINDOW: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 static DETACHED_WINDOW_COUNT: AtomicU32 = AtomicU32::new(0);
+#[cfg(target_os = "macos")]
+static MAIN_PANEL_CONFIGURED: AtomicBool = AtomicBool::new(false);
 static ALLOW_APP_EXIT: AtomicBool = AtomicBool::new(false);
 static IS_SCREEN_CAPTURING: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
@@ -555,33 +557,35 @@ fn configure_nswindow_overlay_props(ns_win: *mut std::ffi::c_void) {
         let send_void_bool: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
             std::mem::transmute(objc_msgSend as *const ());
 
-        // 1. Dynamically swizzle ISA from TaoWindow (NSWindow) -> OmniBoxFullscreenPanel (NSPanel)
-        let panel_cls = get_or_register_omnibox_panel_class();
-        if !panel_cls.is_null() && object_getClass(ns_win) != panel_cls {
-            let _ = object_setClass(ns_win, panel_cls);
+        // 1-3. Static NSPanel ISA swizzling & non-activating panel style properties only need to run once
+        if !MAIN_PANEL_CONFIGURED.load(Ordering::Relaxed) {
+            let panel_cls = get_or_register_omnibox_panel_class();
+            if !panel_cls.is_null() && object_getClass(ns_win) != panel_cls {
+                let _ = object_setClass(ns_win, panel_cls);
+            }
+
+            let sel_get_mask = sel_registerName(b"styleMask\0".as_ptr() as _);
+            let cur_mask = send_usize(ns_win, sel_get_mask);
+            let nonactivating_bit: usize = 1 << 7;
+            if (cur_mask & nonactivating_bit) == 0 {
+                let sel_set_mask = sel_registerName(b"setStyleMask:\0".as_ptr() as _);
+                send_void_usize(ns_win, sel_set_mask, cur_mask | nonactivating_bit | (1 << 3));
+            }
+
+            let sel_floating = sel_registerName(b"setFloatingPanel:\0".as_ptr() as _);
+            send_void_bool(ns_win, sel_floating, 1);
+
+            let sel_becomes_key = sel_registerName(b"setBecomesKeyOnlyIfNeeded:\0".as_ptr() as _);
+            send_void_bool(ns_win, sel_becomes_key, 0);
+
+            let sel_works_modal = sel_registerName(b"setWorksWhenModal:\0".as_ptr() as _);
+            send_void_bool(ns_win, sel_works_modal, 1);
+
+            let sel_hides = sel_registerName(b"setHidesOnDeactivate:\0".as_ptr() as _);
+            send_void_bool(ns_win, sel_hides, 0);
+
+            MAIN_PANEL_CONFIGURED.store(true, Ordering::Relaxed);
         }
-
-        // 2. Apply NSWindowStyleMaskNonactivatingPanel (1 << 7) | NSWindowStyleMaskResizable (1 << 3)
-        let sel_get_mask = sel_registerName(b"styleMask\0".as_ptr() as _);
-        let cur_mask = send_usize(ns_win, sel_get_mask);
-        let nonactivating_bit: usize = 1 << 7;
-        if (cur_mask & nonactivating_bit) == 0 {
-            let sel_set_mask = sel_registerName(b"setStyleMask:\0".as_ptr() as _);
-            send_void_usize(ns_win, sel_set_mask, cur_mask | nonactivating_bit | (1 << 3));
-        }
-
-        // 3. Configure NSPanel floating & key behavior
-        let sel_floating = sel_registerName(b"setFloatingPanel:\0".as_ptr() as _);
-        send_void_bool(ns_win, sel_floating, 1);
-
-        let sel_becomes_key = sel_registerName(b"setBecomesKeyOnlyIfNeeded:\0".as_ptr() as _);
-        send_void_bool(ns_win, sel_becomes_key, 0);
-
-        let sel_works_modal = sel_registerName(b"setWorksWhenModal:\0".as_ptr() as _);
-        send_void_bool(ns_win, sel_works_modal, 1);
-
-        let sel_hides = sel_registerName(b"setHidesOnDeactivate:\0".as_ptr() as _);
-        send_void_bool(ns_win, sel_hides, 0);
 
         // 4. NSWindowCollectionBehaviorCanJoinAllSpaces (1 << 0)
         //    | NSWindowCollectionBehaviorTransient (1 << 3)
@@ -666,11 +670,25 @@ fn place_nswindow_on_active_mouse_screen(ns_win: *mut std::ffi::c_void, reset_co
 
         // CoreGraphics top-left coordinate on the target monitor
         let cg_x = bounds.origin.x + (bounds.size.width - win_w) / 2.0;
-        let cg_top_y = bounds.origin.y + bounds.size.height * 0.20;
+        let cg_top_y = if win_h > bounds.size.height * 0.70 {
+            bounds.origin.y + (bounds.size.height - win_h) * 0.46
+        } else {
+            bounds.origin.y + bounds.size.height * 0.20
+        };
 
         // Convert to Cocoa bottom-left origin coordinate (main screen bottom-left is 0,0)
         let cocoa_x = cg_x.round();
         let cocoa_y = (main_h - cg_top_y - win_h).round();
+
+        // Fast-path skip: if window is already at the exact target monitor & frame, avoid expensive WindowServer setFrame:display:!
+        if (cur_frame.origin.x - cocoa_x).abs() < 1.0
+            && (cur_frame.origin.y - cocoa_y).abs() < 1.0
+            && (cur_frame.size.width - win_w).abs() < 1.0
+            && (cur_frame.size.height - win_h).abs() < 1.0
+        {
+            LAST_ACTIVE_DISPLAY_ID.store(display_id, Ordering::Relaxed);
+            return display_id;
+        }
 
         let new_frame = CGRect {
             origin: CGPoint {
@@ -748,16 +766,55 @@ fn check_macos_pasteboard_change() {
     }
 }
 
+/// Direct in-process Objective-C `NSPasteboard` UTF-8 text read (~0.02ms, zero subprocess overhead!)
 #[cfg(target_os = "macos")]
 fn read_macos_clipboard_text() -> String {
-    if let Ok(out) = Command::new("pbpaste").output() {
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    use std::ffi::{c_void, CStr};
+    unsafe {
+        let cls_pb = objc_getClass(b"NSPasteboard\0".as_ptr() as _);
+        let cls_str = objc_getClass(b"NSString\0".as_ptr() as _);
+        if cls_pb.is_null() || cls_str.is_null() {
+            return String::new();
+        }
+
+        let send_id: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let send_id_ptr: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let send_cstr: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const std::os::raw::c_char =
+            std::mem::transmute(objc_msgSend as *const ());
+
+        let sel_gen = sel_registerName(b"generalPasteboard\0".as_ptr() as _);
+        let pb = send_id(cls_pb, sel_gen);
+        if pb.is_null() {
+            return String::new();
+        }
+
+        let sel_utf8 = sel_registerName(b"stringWithUTF8String:\0".as_ptr() as _);
+        let sel_str_for_type = sel_registerName(b"stringForType:\0".as_ptr() as _);
+        let sel_cstr = sel_registerName(b"UTF8String\0".as_ptr() as _);
+
+        let t_utf8 = send_id_ptr(cls_str, sel_utf8, b"public.utf8-plain-text\0".as_ptr() as _);
+        let mut ns_val = send_id_ptr(pb, sel_str_for_type, t_utf8);
+        if ns_val.is_null() {
+            let t_legacy = send_id_ptr(cls_str, sel_utf8, b"NSStringPboardType\0".as_ptr() as _);
+            ns_val = send_id_ptr(pb, sel_str_for_type, t_legacy);
+        }
+        if ns_val.is_null() {
+            return String::new();
+        }
+
+        let c_ptr = send_cstr(ns_val, sel_cstr);
+        if c_ptr.is_null() {
+            return String::new();
+        }
+
+        let text = CStr::from_ptr(c_ptr).to_string_lossy().trim().to_string();
         if text.chars().count() > 3000 {
             return text.chars().take(3000).collect();
         }
-        return text;
+        text
     }
-    String::new()
 }
 
 #[cfg(target_os = "macos")]
@@ -913,8 +970,8 @@ fn summon_macos_overlay_on_current_space_and_screen(win: &tauri::WebviewWindow) 
             // Step 1: Ensure NSPanel class + NonactivatingPanel styleMask + FullScreenAuxiliary
             configure_nswindow_overlay_props(ns_win);
 
-            // Step 2: Move panel frame to the monitor where the mouse cursor is currently located (Screen 1, 2, or 3)
-            place_nswindow_on_active_mouse_screen(ns_win, true);
+            // Step 2: Move panel frame to the monitor where the mouse cursor is currently located WITHOUT forcing a compact height reset
+            place_nswindow_on_active_mouse_screen(ns_win, false);
 
             // Step 3: Make Non-activating NSPanel key and order front WITHOUT calling [NSApp activateIgnoringOtherApps:YES]!
             // Calling activateIgnoringOtherApps forces macOS out of the Full Screen Space;
@@ -1218,6 +1275,11 @@ async fn rescan_system_apps(
     let combined = build_core_items(&fresh_apps);
     *state.sys_apps.lock().unwrap() = fresh_apps.clone();
     *state.items.lock().unwrap() = combined;
+    if let Ok(serialized) = serde_json::to_string(&fresh_apps) {
+        if let Ok(db) = state.db.lock() {
+            let _ = db.kv_put("system", "cached-sys-apps-v1", &serialized);
+        }
+    }
     Ok(fresh_apps)
 }
 
@@ -1822,8 +1884,10 @@ fn toggle_launcher_window(app_handle: &AppHandle) {
             }
             let _ = win.hide();
         } else {
-            let _ = win.unminimize();
-            let eval_script = build_window_shown_eval_script();
+            if win.is_minimized().unwrap_or(false) {
+                let _ = win.unminimize();
+            }
+            // Step 1: Immediately present and focus the native NSPanel on screen (< 1ms) BEFORE evaluating JS!
             #[cfg(target_os = "macos")]
             {
                 summon_macos_overlay_on_current_space_and_screen(&win);
@@ -1833,6 +1897,8 @@ fn toggle_launcher_window(app_handle: &AppHandle) {
                 let _ = win.show();
                 let _ = win.set_focus();
             }
+            // Step 2: Build context script (now using 0.02ms in-process NSPasteboard read) & notify frontend
+            let eval_script = build_window_shown_eval_script();
             let _ = win.eval(&eval_script);
         }
     }
@@ -1918,16 +1984,16 @@ fn spawn_macos_global_hotkey_listener(app_handle: AppHandle, hotkey_ref: Arc<Mut
         check_macos_pasteboard_change();
 
         loop {
-            std::thread::sleep(Duration::from_millis(12));
+            std::thread::sleep(Duration::from_millis(6));
             tick_counter = tick_counter.wrapping_add(1);
 
-            if tick_counter % 10 == 0 {
+            if tick_counter % 20 == 0 {
                 check_macos_pasteboard_change();
             }
 
             // Detect Command+Tab or Dock activation (`[NSApp isActive]` transitioning false -> true)
             // and automatically raise all standalone detached windows above Chrome / background apps!
-            if tick_counter % 3 == 0 {
+            if tick_counter % 6 == 0 {
                 let cur_app_active = is_macos_app_active();
                 if !prev_app_active
                     && cur_app_active
@@ -2131,10 +2197,10 @@ fn spawn_macos_global_hotkey_listener(app_handle: AppHandle, hotkey_ref: Arc<Mut
                     }
                 } else if !cmd_down && prev_cmd_down {
                     let held_ms = cmd_press_start.elapsed().as_millis();
-                    if !cmd_tainted && (15..=360).contains(&held_ms) {
+                    if !cmd_tainted && (4..=380).contains(&held_ms) {
                         if let Some(prev_release) = last_clean_cmd_release {
-                            if prev_release.elapsed() <= Duration::from_millis(400)
-                                && last_trigger_at.elapsed() > Duration::from_millis(250)
+                            if prev_release.elapsed() <= Duration::from_millis(420)
+                                && last_trigger_at.elapsed() > Duration::from_millis(220)
                             {
                                 last_clean_cmd_release = None;
                                 last_trigger_at = Instant::now();
@@ -4827,6 +4893,11 @@ fn setup_system_tray(
                             let cache_dir = state.icon_cache_dir.clone();
                             let fresh = scan_system_applications(&cache_dir);
                             let combined = build_core_items(&fresh);
+                            if let Ok(serialized) = serde_json::to_string(&fresh) {
+                                if let Ok(db) = state.db.lock() {
+                                    let _ = db.kv_put("system", "cached-sys-apps-v1", &serialized);
+                                }
+                            }
                             if let Ok(mut s) = state.sys_apps.lock() {
                                 *s = fresh;
                             }
@@ -4979,7 +5050,27 @@ fn main() {
     let icon_cache_dir = app_data_dir.join("app_icons_cache");
 
     let db = AppDatabase::init(db_path).expect("Failed to initialize OmniBox SQLite database");
-    let sys_apps = scan_system_applications(&icon_cache_dir);
+
+    // Fast Cold-Start Snapshot: Load cached system apps from SQLite (< 5ms) so window & hotkeys are ready instantly,
+    // then refresh `scan_system_applications` asynchronously in the background!
+    let cached_sys_apps: Option<Vec<SearchableItem>> = db
+        .kv_get("system", "cached-sys-apps-v1")
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<SearchableItem>>(&raw).ok())
+        .filter(|list| !list.is_empty());
+
+    let loaded_from_cache = cached_sys_apps.is_some();
+    let sys_apps = match cached_sys_apps {
+        Some(cached) => cached,
+        None => {
+            let scanned = scan_system_applications(&icon_cache_dir);
+            if let Ok(serialized) = serde_json::to_string(&scanned) {
+                let _ = db.kv_put("system", "cached-sys-apps-v1", &serialized);
+            }
+            scanned
+        }
+    };
     let initial_items = build_core_items(&sys_apps);
 
     // Load saved settings from SQLite if present
@@ -5054,6 +5145,35 @@ fn main() {
                 }
                 spawn_macos_global_hotkey_listener(app.handle().clone(), hotkey_for_setup);
             }
+
+            // Background incremental refresh of macOS system applications when cold-started from SQLite snapshot
+            if loaded_from_cache {
+                let bg_handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    use tauri::Emitter;
+                    std::thread::sleep(Duration::from_millis(800));
+                    if let Some(state) = bg_handle.try_state::<AppState>() {
+                        let cache_dir = state.icon_cache_dir.clone();
+                        let fresh = scan_system_applications(&cache_dir);
+                        if !fresh.is_empty() {
+                            let combined = build_core_items(&fresh);
+                            if let Ok(serialized) = serde_json::to_string(&fresh) {
+                                if let Ok(db) = state.db.lock() {
+                                    let _ = db.kv_put("system", "cached-sys-apps-v1", &serialized);
+                                }
+                            }
+                            if let Ok(mut s) = state.sys_apps.lock() {
+                                *s = fresh.clone();
+                            }
+                            if let Ok(mut it) = state.items.lock() {
+                                *it = combined;
+                            }
+                            let _ = bg_handle.emit("sys-apps-updated", &fresh);
+                        }
+                    }
+                });
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

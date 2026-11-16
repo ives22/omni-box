@@ -1259,7 +1259,15 @@ export const useLauncherStore = defineStore('launcher', () => {
       showToast(`已复制到剪贴板：${copied.slice(0, 32)}`)
     })
 
-    const savedSettings = await kvGet<UserSettings>('system', 'user-settings', DEFAULT_USER_SETTINGS)
+    // Parallelize all independent SQLite & native IPC reads to minimize cold-start latency
+    const [savedSettings, savedDark, savedTotp, savedExtPlugins, fetchedApps] = await Promise.all([
+      kvGet<UserSettings>('system', 'user-settings', DEFAULT_USER_SETTINGS),
+      kvGet<boolean>('system', 'theme-dark', false),
+      kvGet<TotpEntry[]>('authenticator', 'entries', DEFAULT_TOTP_LIST),
+      kvGet<ExternalUtoolsPlugin[]>('utools-hub', 'plugins', DEFAULT_EXTERNAL_PLUGINS),
+      fetchSystemApps()
+    ])
+
     const mergedProfiles = {
       ...JSON.parse(JSON.stringify(DEFAULT_AI_PROVIDER_PROFILES)),
       ...(savedSettings?.aiProviderProfiles || {})
@@ -1288,7 +1296,6 @@ export const useLauncherStore = defineStore('launcher', () => {
     if (userSettings.value.themeMode) {
       setThemeMode(userSettings.value.themeMode)
     } else {
-      const savedDark = await kvGet<boolean>('system', 'theme-dark', false)
       applyDarkClass(savedDark)
     }
 
@@ -1306,12 +1313,9 @@ export const useLauncherStore = defineStore('launcher', () => {
     syncPreferencesToNative()
     usageStatsMap.value = getFrecencyMap()
 
-    totpEntries.value = await kvGet<TotpEntry[]>('authenticator', 'entries', DEFAULT_TOTP_LIST)
-    externalPlugins.value = await kvGet<ExternalUtoolsPlugin[]>(
-      'utools-hub',
-      'plugins',
-      DEFAULT_EXTERNAL_PLUGINS
-    )
+    totpEntries.value = savedTotp
+    externalPlugins.value = savedExtPlugins
+    systemApps.value = fetchedApps
 
     if (standaloneParam) {
       openPlugin(standaloneParam)
@@ -1337,10 +1341,22 @@ export const useLauncherStore = defineStore('launcher', () => {
       }
     }
 
-    systemApps.value = await fetchSystemApps()
-    refreshLocalIp()
-    await refreshTotpCodes()
+    // Render search results immediately without waiting for local IP or TOTP computation
     await runSearch()
+    refreshLocalIp()
+    refreshTotpCodes()
+
+    // Listen for background incremental app index refresh from Rust cold-start cache sync
+    if (isTauriEnv()) {
+      listen<SystemAppItem[]>('sys-apps-updated', (event) => {
+        if (Array.isArray(event.payload) && event.payload.length > 0) {
+          systemApps.value = event.payload
+          if (!activePluginId.value) {
+            runSearch()
+          }
+        }
+      }).catch(() => {})
+    }
 
     setInterval(async () => {
       await refreshTotpCodes()
