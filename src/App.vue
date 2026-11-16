@@ -50,9 +50,17 @@ const contentRef = ref<HTMLElement | null>(null)
 const searchBarRef = ref<InstanceType<typeof SearchBar> | null>(null)
 let lastEscapeHandledAt = 0
 let lastCompactSpec = ''
+let isPreOcclusionResetting = false
+
+function syncNativeHiddenCleanFlag() {
+  if (!inTauri || store.isStandaloneWindow) return
+  const cleanIdle =
+    !store.activePluginId && !isRecentGridExpanded.value && !store.searchQuery.trim()
+  invoke('mark_main_hidden_clean_state', { cleanIdle }).catch(() => {})
+}
 
 // Synchronize native window height while keeping width (860px) and top-left position unchanged
-function syncCompactLauncherHeight(isInitial = false) {
+function syncCompactLauncherHeight(isInitial = false, shouldFocus = true) {
   if (!inTauri || store.isStandaloneWindow || store.activePluginId) return
   nextTick(() => {
     const targetWidth = store.isWindowMaximized ? 1120 : 860
@@ -79,7 +87,7 @@ function syncCompactLauncherHeight(isInitial = false) {
 
     // Skip redundant native IPC + WindowServer resize if dimensions haven't changed at all!
     if (!isInitial && specKey === lastCompactSpec) {
-      if (!store.activePluginId) {
+      if (shouldFocus && !store.activePluginId) {
         searchBarRef.value?.focusActiveInput()
       }
       return
@@ -94,7 +102,7 @@ function syncCompactLauncherHeight(isInitial = false) {
       maximized
     })
       .then(() => {
-        if (!store.activePluginId) {
+        if (shouldFocus && !store.activePluginId) {
           searchBarRef.value?.focusActiveInput()
         }
       })
@@ -108,7 +116,8 @@ function syncCompactLauncherHeight(isInitial = false) {
 watch(
   [() => store.activePluginId, () => store.isWindowMaximized],
   ([newPluginId, isMax]) => {
-    if (!inTauri) return
+    if (!inTauri || isPreOcclusionResetting) return
+    syncNativeHiddenCleanFlag()
     if (store.isStandaloneWindow) {
       invoke('resize_window', {
         width: 1040,
@@ -145,6 +154,8 @@ watch(
     () => store.aiAnswerState
   ],
   () => {
+    if (isPreOcclusionResetting) return
+    syncNativeHiddenCleanFlag()
     if (!store.activePluginId) {
       syncCompactLauncherHeight(false)
     }
@@ -161,6 +172,7 @@ function resetLauncherToCleanState() {
   store.aiAnswerState = null
   store.toastMessage = null
   isRecentGridExpanded.value = false
+  syncNativeHiddenCleanFlag()
 }
 
 function resolveAutoClearThresholdMs(policy?: string): number {
@@ -399,18 +411,37 @@ onMounted(async () => {
   winObj.__omniboxResetState = resetLauncherToCleanState
   winObj.__omniboxOnWindowShown = handleWindowShownWithContext
   winObj.__omniboxOnWindowHidden = () => {
+    isPreOcclusionResetting = true
     store.isSuperPanelOpen = false
     store.aiAnswerState = null
     store.toastMessage = null
-    // Note: Do NOT clear `store.activePluginId` on window hide so that if the user switches to
-    // another app to copy text (e.g. Text 2 for DiffViewer) and re-opens OmniBox within 5 minutes,
-    // the active tool and its live DOM / cursor state remain intact!
+
+    // If user-center (settings page) was open and dismissed via outside click or hotkey (without Esc),
+    // immediately reset back to the compact search bar while `NSWindow` is at `alpha = 0.0` (un-occluded)
+    // so `WKWebView` flushes the fresh `860x172` search bar frame BEFORE `orderOut:`!
+    // Note: Regular workbench tools (JSON Studio, Diff Viewer, Authenticator, Port Studio, etc.)
+    // keep `store.activePluginId` intact for 5-minute tool continuity!
+    if (store.activePluginId === 'user-center') {
+      store.activePluginId = null
+      store.subInputQuery = ''
+      store.isDetachedWindow = false
+      store.isWindowMaximized = false
+    }
+
     if (!store.activePluginId) {
       isRecentGridExpanded.value = false
-      if (store.userSettings.autoClearWindow === '立即清空') {
+      store.isWindowMaximized = false
+      if ((store.userSettings.autoClearWindow || '立即清空') === '立即清空') {
         store.searchQuery = ''
       }
+      lastCompactSpec = ''
+      syncCompactLauncherHeight(true, false)
     }
+
+    syncNativeHiddenCleanFlag()
+    nextTick(() => {
+      isPreOcclusionResetting = false
+    })
   }
   winObj.__omniboxOpenSuperPanel = (payload) => {
     store.openSuperPanel(payload?.clipboardText || '')

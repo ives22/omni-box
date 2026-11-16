@@ -212,7 +212,8 @@ export const useLauncherStore = defineStore('launcher', () => {
       superPanelHoldMs: s.superPanelHoldMs ?? 250,
       superPanelTrigger: s.superPanelMouseTrigger || '长按鼠标右键',
       windowOpacity: s.windowOpacity ?? 98,
-      launchAtLogin: s.launchAtLogin !== false
+      launchAtLogin: s.launchAtLogin !== false,
+      autoClearWindow: s.autoClearWindow || '立即清空'
     }).catch(() => {})
   }
 

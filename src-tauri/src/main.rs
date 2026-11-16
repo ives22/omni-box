@@ -37,6 +37,16 @@ static IS_DETACHED_WINDOW: AtomicBool = AtomicBool::new(false);
 static DETACHED_WINDOW_COUNT: AtomicU32 = AtomicU32::new(0);
 #[cfg(target_os = "macos")]
 static MAIN_PANEL_CONFIGURED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static SAVED_WINDOW_OPACITY_PCT: AtomicU32 = AtomicU32::new(98);
+#[cfg(target_os = "macos")]
+static MAIN_WINDOW_VIS_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static MAIN_IS_STEALTH_HIDING: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static MAIN_HIDDEN_CLEAN_IDLE: AtomicBool = AtomicBool::new(true);
+#[cfg(target_os = "macos")]
+static AUTO_CLEAR_THRESHOLD_MS: AtomicU64 = AtomicU64::new(0);
 static ALLOW_APP_EXIT: AtomicBool = AtomicBool::new(false);
 static IS_SCREEN_CAPTURING: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
@@ -723,17 +733,207 @@ fn hide_nswindow_native(ns_win: *mut std::ffi::c_void) {
 }
 
 #[cfg(target_os = "macos")]
-fn set_nswindow_alpha(ns_win: *mut std::ffi::c_void, opacity_percent: f64) {
+fn set_nswindow_raw_alpha(ns_win: *mut std::ffi::c_void, alpha: f64) {
     use std::ffi::c_void;
     if ns_win.is_null() {
         return;
     }
-    let alpha = (opacity_percent / 100.0).clamp(0.75, 1.0);
     unsafe {
         let send_void_f64: unsafe extern "C" fn(*mut c_void, *mut c_void, f64) =
             std::mem::transmute(objc_msgSend as *const ());
         let sel_alpha = sel_registerName(b"setAlphaValue:\0".as_ptr() as _);
         send_void_f64(ns_win, sel_alpha, alpha);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_nswindow_ignores_mouse(ns_win: *mut std::ffi::c_void, ignore: bool) {
+    use std::ffi::c_void;
+    if ns_win.is_null() {
+        return;
+    }
+    unsafe {
+        let send_void_bool: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let sel_ignore = sel_registerName(b"setIgnoresMouseEvents:\0".as_ptr() as _);
+        send_void_bool(ns_win, sel_ignore, if ignore { 1 } else { 0 });
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_nswindow_alpha(ns_win: *mut std::ffi::c_void, opacity_percent: f64) {
+    let alpha = (opacity_percent / 100.0).clamp(0.75, 1.0);
+    set_nswindow_raw_alpha(ns_win, alpha);
+}
+
+/// Zero-flash two-stage hide for the `main` launcher window:
+/// 1. Instantly drops `alphaValue` to `0.0` and enables mouse click pass-through (`0.05ms` visual vanish);
+/// 2. Keeps `NSWindow` un-occluded for `55ms` while Vue resets any open settings/expanded view back to the
+///    compact search bar and `WKWebView` flushes the fresh `860x172` frame into its GPU backing store;
+/// 3. Finally executes `orderOut:` + `win.hide()` so the next hotkey summon has ZERO stale frame flash!
+fn stealth_hide_main_window(app_handle: &AppHandle) {
+    LAST_WINDOW_HIDDEN_AT_MS.store(now_unix_ms(), Ordering::Relaxed);
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(mut map) = pre_maximized_frames_map().lock() {
+            map.remove("main");
+        }
+        let seq = MAIN_WINDOW_VIS_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        MAIN_IS_STEALTH_HIDING.store(true, Ordering::SeqCst);
+
+        if let Some(win) = app_handle.get_webview_window("main") {
+            if let Ok(ns_win) = win.ns_window() {
+                set_nswindow_raw_alpha(ns_win, 0.0);
+                set_nswindow_ignores_mouse(ns_win, true);
+                if !ns_win.is_null() {
+                    unsafe {
+                        use std::ffi::c_void;
+                        let send_void: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                            std::mem::transmute(objc_msgSend as *const ());
+                        let sel_resign = sel_registerName(b"resignKeyWindow\0".as_ptr() as _);
+                        send_void(ns_win, sel_resign);
+                    }
+                }
+            }
+            let _ = win.eval("window.__omniboxOnWindowHidden ? window.__omniboxOnWindowHidden() : (window.__omniboxResetState && window.__omniboxResetState())");
+        }
+
+        let handle_for_finalize = app_handle.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(55));
+            if MAIN_WINDOW_VIS_SEQ.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            let h_inner = handle_for_finalize.clone();
+            let _ = handle_for_finalize.run_on_main_thread(move || {
+                if MAIN_WINDOW_VIS_SEQ.load(Ordering::SeqCst) != seq {
+                    return;
+                }
+                if let Some(win) = h_inner.get_webview_window("main") {
+                    if let Ok(ns_win) = win.ns_window() {
+                        if !ns_win.is_null() {
+                            unsafe {
+                                use std::ffi::c_void;
+                                let send_void_ptr: unsafe extern "C" fn(
+                                    *mut c_void,
+                                    *mut c_void,
+                                    *mut c_void,
+                                ) = std::mem::transmute(objc_msgSend as *const ());
+                                let sel_order_out = sel_registerName(b"orderOut:\0".as_ptr() as _);
+                                send_void_ptr(ns_win, sel_order_out, std::ptr::null_mut());
+                            }
+                        }
+                        set_nswindow_ignores_mouse(ns_win, false);
+                    }
+                    let _ = win.hide();
+                }
+                MAIN_IS_STEALTH_HIDING.store(false, Ordering::SeqCst);
+            });
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(win) = app_handle.get_webview_window("main") {
+            let _ = win.eval("window.__omniboxOnWindowHidden && window.__omniboxOnWindowHidden()");
+            let _ = win.hide();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn restore_main_window_alpha_and_seq(win: &tauri::WebviewWindow) {
+    MAIN_WINDOW_VIS_SEQ.fetch_add(1, Ordering::SeqCst);
+    MAIN_IS_STEALTH_HIDING.store(false, Ordering::SeqCst);
+    let saved_pct = SAVED_WINDOW_OPACITY_PCT.load(Ordering::Relaxed) as f64;
+    let target_alpha = (saved_pct / 100.0).clamp(0.75, 1.0);
+    if let Ok(ns_win) = win.ns_window() {
+        set_nswindow_ignores_mouse(ns_win, false);
+        set_nswindow_raw_alpha(ns_win, target_alpha);
+    }
+}
+
+fn reveal_main_window_cleanly(app_handle: &AppHandle) {
+    if let Some(win) = app_handle.get_webview_window("main") {
+        if win.is_minimized().unwrap_or(false) {
+            let _ = win.unminimize();
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let seq = MAIN_WINDOW_VIS_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+            MAIN_IS_STEALTH_HIDING.store(false, Ordering::SeqCst);
+
+            let now = now_unix_ms();
+            let last_hidden = LAST_WINDOW_HIDDEN_AT_MS.load(Ordering::Relaxed);
+            let hidden_ms_ago = if last_hidden == 0 {
+                999_999_999
+            } else {
+                now.saturating_sub(last_hidden)
+            };
+
+            let was_clean_idle = MAIN_HIDDEN_CLEAN_IDLE.load(Ordering::Relaxed);
+            let clear_thresh = AUTO_CLEAR_THRESHOLD_MS.load(Ordering::Relaxed);
+            let needs_expired_reset_mask = !was_clean_idle
+                && (hidden_ms_ago >= 300_000
+                    || (clear_thresh > 0 && hidden_ms_ago >= clear_thresh));
+
+            let saved_pct = SAVED_WINDOW_OPACITY_PCT.load(Ordering::Relaxed) as f64;
+            let target_alpha = (saved_pct / 100.0).clamp(0.75, 1.0);
+
+            if let Ok(ns_win) = win.ns_window() {
+                set_nswindow_ignores_mouse(ns_win, false);
+                if needs_expired_reset_mask {
+                    set_nswindow_raw_alpha(ns_win, 0.0);
+                } else {
+                    set_nswindow_raw_alpha(ns_win, target_alpha);
+                }
+            }
+
+            summon_macos_overlay_on_current_space_and_screen(&win);
+            let eval_script = build_window_shown_eval_script();
+            let _ = win.eval(&eval_script);
+
+            if needs_expired_reset_mask {
+                let handle_for_alpha = app_handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(30));
+                    if MAIN_WINDOW_VIS_SEQ.load(Ordering::SeqCst) != seq {
+                        return;
+                    }
+                    let h_inner = handle_for_alpha.clone();
+                    let _ = handle_for_alpha.run_on_main_thread(move || {
+                        if MAIN_WINDOW_VIS_SEQ.load(Ordering::SeqCst) != seq {
+                            return;
+                        }
+                        if let Some(w) = h_inner.get_webview_window("main") {
+                            if let Ok(nw) = w.ns_window() {
+                                set_nswindow_raw_alpha(nw, target_alpha);
+                            }
+                        }
+                    });
+                });
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = win.show();
+            let _ = win.set_focus();
+            let eval_script = build_window_shown_eval_script();
+            let _ = win.eval(&eval_script);
+        }
+    }
+}
+
+#[tauri::command]
+fn mark_main_hidden_clean_state(clean_idle: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        MAIN_HIDDEN_CLEAN_IDLE.store(clean_idle, Ordering::Relaxed);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = clean_idle;
     }
 }
 
@@ -1503,7 +1703,11 @@ fn minimize_window(window: tauri::Window) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn hide_window(window: tauri::Window) -> Result<(), String> {
+fn hide_window(window: tauri::Window, app_handle: AppHandle) -> Result<(), String> {
+    if window.label() == "main" {
+        stealth_hide_main_window(&app_handle);
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     {
         if let Ok(mut map) = pre_maximized_frames_map().lock() {
@@ -1521,7 +1725,8 @@ fn hide_window(window: tauri::Window) -> Result<(), String> {
 fn close_current_window(window: tauri::Window, app_handle: AppHandle) -> Result<(), String> {
     let label = window.label().to_string();
     if label == "main" {
-        return hide_window(window);
+        stealth_hide_main_window(&app_handle);
+        return Ok(());
     }
     #[cfg(target_os = "macos")]
     {
@@ -1641,11 +1846,7 @@ async fn spawn_detached_plugin_window(
             if let Some(main_win) = handle_for_reuse.get_webview_window("main") {
                 let _ = main_win
                     .eval("window.__omniboxResetState && window.__omniboxResetState()");
-                #[cfg(target_os = "macos")]
-                if let Ok(ns_main) = main_win.ns_window() {
-                    hide_nswindow_native(ns_main);
-                }
-                let _ = main_win.hide();
+                stealth_hide_main_window(&handle_for_reuse);
             }
             let _ = existing_win.unminimize();
             let _ = existing_win.show();
@@ -1721,11 +1922,7 @@ async fn spawn_detached_plugin_window(
         if let Some(main_win) = handle_for_main.get_webview_window("main") {
             let _ = main_win
                 .eval("window.__omniboxResetState && window.__omniboxResetState()");
-            #[cfg(target_os = "macos")]
-            if let Ok(ns_main) = main_win.ns_window() {
-                hide_nswindow_native(ns_main);
-            }
-            let _ = main_win.hide();
+            stealth_hide_main_window(&handle_for_main);
         }
 
         #[cfg(target_os = "macos")]
@@ -1787,6 +1984,7 @@ fn sync_native_preferences(
     super_panel_trigger: String,
     window_opacity: f64,
     launch_at_login: bool,
+    auto_clear_window: Option<String>,
     window: tauri::Window,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
@@ -1803,6 +2001,19 @@ fn sync_native_preferences(
                 _ => 0,
             };
             SUPER_PANEL_TRIGGER_MODE.store(trigger_mode, Ordering::Relaxed);
+            SAVED_WINDOW_OPACITY_PCT.store(
+                window_opacity.round().clamp(75.0, 100.0) as u32,
+                Ordering::Relaxed,
+            );
+            if let Some(policy) = auto_clear_window {
+                let thresh = match policy.as_str() {
+                    "1 分钟" => 60_000,
+                    "3 分钟" => 180_000,
+                    "5 分钟" => 300_000,
+                    _ => 0,
+                };
+                AUTO_CLEAR_THRESHOLD_MS.store(thresh, Ordering::Relaxed);
+            }
             let _ = apply_macos_launch_at_login(launch_at_login);
 
             if let Ok(guard) = state.tray_handles.lock() {
@@ -1814,8 +2025,10 @@ fn sync_native_preferences(
             }
         }
 
-        if let Ok(ns_win) = window.ns_window() {
-            set_nswindow_alpha(ns_win, window_opacity);
+        if window.label() != "main" || !MAIN_IS_STEALTH_HIDING.load(Ordering::Relaxed) {
+            if let Ok(ns_win) = window.ns_window() {
+                set_nswindow_alpha(ns_win, window_opacity);
+            }
         }
     }
     Ok(())
@@ -1864,7 +2077,12 @@ fn build_window_shown_eval_script() -> String {
 
 fn toggle_launcher_window(app_handle: &AppHandle) {
     if let Some(win) = app_handle.get_webview_window("main") {
-        let visible = win.is_visible().unwrap_or(false);
+        let raw_visible = win.is_visible().unwrap_or(false);
+        #[cfg(target_os = "macos")]
+        let visible = raw_visible && !MAIN_IS_STEALTH_HIDING.load(Ordering::Relaxed);
+        #[cfg(not(target_os = "macos"))]
+        let visible = raw_visible;
+
         let focused = win.is_focused().unwrap_or(false);
 
         #[cfg(target_os = "macos")]
@@ -1877,29 +2095,9 @@ fn toggle_launcher_window(app_handle: &AppHandle) {
         let on_same_display = true;
 
         if visible && focused && on_same_display {
-            let _ = win.eval("window.__omniboxOnWindowHidden && window.__omniboxOnWindowHidden()");
-            #[cfg(target_os = "macos")]
-            if let Ok(ns_win) = win.ns_window() {
-                hide_nswindow_native(ns_win);
-            }
-            let _ = win.hide();
+            stealth_hide_main_window(app_handle);
         } else {
-            if win.is_minimized().unwrap_or(false) {
-                let _ = win.unminimize();
-            }
-            // Step 1: Immediately present and focus the native NSPanel on screen (< 1ms) BEFORE evaluating JS!
-            #[cfg(target_os = "macos")]
-            {
-                summon_macos_overlay_on_current_space_and_screen(&win);
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = win.show();
-                let _ = win.set_focus();
-            }
-            // Step 2: Build context script (now using 0.02ms in-process NSPasteboard read) & notify frontend
-            let eval_script = build_window_shown_eval_script();
-            let _ = win.eval(&eval_script);
+            reveal_main_window_cleanly(app_handle);
         }
     }
 }
@@ -2028,10 +2226,12 @@ fn spawn_macos_global_hotkey_listener(app_handle: AppHandle, hotkey_ref: Arc<Mut
                 let ctrl_down = (flags & FLAG_CTRL) != 0;
                 let shift_down = (flags & FLAG_SHIFT) != 0;
                 let is_capturing = IS_SCREEN_CAPTURING.load(Ordering::Relaxed);
+                let is_stealth_hiding = MAIN_IS_STEALTH_HIDING.load(Ordering::Relaxed);
 
                 // 0a. Click outside window bounds -> automatically close/hide OmniBox
                 //     (Only when HIDE_ON_BLUR_ENABLED is true AND not pinned on top AND not detached AND not in interactive screen capture)
                 if !is_capturing
+                    && !is_stealth_hiding
                     && mouse_down
                     && !prev_mouse_down
                     && HIDE_ON_BLUR_ENABLED.load(Ordering::Relaxed)
@@ -2040,6 +2240,9 @@ fn spawn_macos_global_hotkey_listener(app_handle: AppHandle, hotkey_ref: Arc<Mut
                 {
                     let handle_clone = app_handle.clone();
                     let _ = app_handle.run_on_main_thread(move || {
+                        if MAIN_IS_STEALTH_HIDING.load(Ordering::Relaxed) {
+                            return;
+                        }
                         if let Some(win) = handle_clone.get_webview_window("main") {
                             if win.is_visible().unwrap_or(false) {
                                 if let Ok(ns_win) = win.ns_window() {
@@ -2068,9 +2271,7 @@ fn spawn_macos_global_hotkey_listener(app_handle: AppHandle, hotkey_ref: Arc<Mut
                                                 && cocoa_y >= frame.origin.y
                                                 && cocoa_y <= frame.origin.y + frame.size.height;
                                             if !inside {
-                                                let _ = win.eval("window.__omniboxOnWindowHidden ? window.__omniboxOnWindowHidden() : (window.__omniboxResetState && window.__omniboxResetState())");
-                                                hide_nswindow_native(ns_win);
-                                                let _ = win.hide();
+                                                stealth_hide_main_window(&handle_clone);
                                             }
                                         }
                                     }
@@ -2118,6 +2319,7 @@ fn spawn_macos_global_hotkey_listener(app_handle: AppHandle, hotkey_ref: Arc<Mut
                                                 "clipboardText": clip
                                             });
                                             let _ = win.unminimize();
+                                            restore_main_window_alpha_and_seq(&win);
                                             summon_macos_overlay_on_current_space_and_screen(&win);
                                             let _ = win.eval(&format!(
                                                 "window.__omniboxOpenSuperPanel && window.__omniboxOpenSuperPanel({})",
@@ -2137,7 +2339,14 @@ fn spawn_macos_global_hotkey_listener(app_handle: AppHandle, hotkey_ref: Arc<Mut
                 }
 
                 // 0. Native Escape (kVK_Escape = 53) handler when OmniBox window is visible
-                if !is_capturing && esc_down && !prev_esc_down && !cmd_down && !opt_down && !ctrl_down {
+                if !is_capturing
+                    && !is_stealth_hiding
+                    && esc_down
+                    && !prev_esc_down
+                    && !cmd_down
+                    && !opt_down
+                    && !ctrl_down
+                {
                     let handle_clone = app_handle.clone();
                     let _ = app_handle.run_on_main_thread(move || {
                         if let Some(win) = handle_clone.get_webview_window("main") {
@@ -2231,14 +2440,21 @@ fn record_item_usage(item_id: String, state: State<'_, AppState>) -> Result<(), 
 }
 
 #[tauri::command]
-fn launch_system_app(app_path: String, window: tauri::Window) -> Result<(), String> {
+fn launch_system_app(
+    app_path: String,
+    window: tauri::Window,
+    app_handle: AppHandle,
+) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        // Hide launcher window immediately in native layer before/while launching target app
-        if let Ok(ns_win) = window.ns_window() {
-            hide_nswindow_native(ns_win);
+        if window.label() == "main" {
+            stealth_hide_main_window(&app_handle);
+        } else {
+            if let Ok(ns_win) = window.ns_window() {
+                hide_nswindow_native(ns_win);
+            }
+            let _ = window.hide();
         }
-        let _ = window.hide();
 
         if app_path.ends_with(".app") {
             Command::new("open")
@@ -2255,6 +2471,7 @@ fn launch_system_app(app_path: String, window: tauri::Window) -> Result<(), Stri
     }
     #[cfg(target_os = "windows")]
     {
+        let _ = app_handle;
         let _ = window.hide();
         Command::new("cmd")
             .args(["/C", "start", "", &app_path])
@@ -2265,13 +2482,16 @@ fn launch_system_app(app_path: String, window: tauri::Window) -> Result<(), Stri
 }
 
 #[tauri::command]
-fn reveal_in_finder(target_path: String, window: tauri::Window) -> Result<(), String> {
+fn reveal_in_finder(
+    target_path: String,
+    window: tauri::Window,
+    app_handle: AppHandle,
+) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(ns_win) = window.ns_window() {
-            hide_nswindow_native(ns_win);
+        if window.label() == "main" && !IS_DETACHED_WINDOW.load(Ordering::Relaxed) {
+            stealth_hide_main_window(&app_handle);
         }
-        let _ = window.hide();
 
         Command::new("open")
             .arg("-R")
@@ -4604,6 +4824,7 @@ fn summon_and_open_plugin_in_main(app_handle: &AppHandle, plugin_id: &str) {
         let _ = win.unminimize();
         #[cfg(target_os = "macos")]
         {
+            restore_main_window_alpha_and_seq(&win);
             summon_macos_overlay_on_current_space_and_screen(&win);
         }
         #[cfg(not(target_os = "macos"))]
@@ -4876,7 +5097,10 @@ fn setup_system_tray(
                         let payload = serde_json::json!({ "clipboardText": clip });
                         let _ = win.unminimize();
                         #[cfg(target_os = "macos")]
-                        summon_macos_overlay_on_current_space_and_screen(&win);
+                        {
+                            restore_main_window_alpha_and_seq(&win);
+                            summon_macos_overlay_on_current_space_and_screen(&win);
+                        }
                         let _ = win.eval(&format!(
                             "window.__omniboxOpenSuperPanel && window.__omniboxOpenSuperPanel({})",
                             payload
@@ -5100,10 +5324,29 @@ fn main() {
         .and_then(|v| v["enableSuperPanel"].as_bool())
         .unwrap_or(true);
 
+    let initial_opacity_pct = saved_settings_json
+        .as_ref()
+        .and_then(|v| v["windowOpacity"].as_f64())
+        .map(|o| o.round().clamp(75.0, 100.0) as u32)
+        .unwrap_or(98);
+
+    let initial_clear_thresh_ms = saved_settings_json
+        .as_ref()
+        .and_then(|v| v["autoClearWindow"].as_str())
+        .map(|policy| match policy {
+            "1 分钟" => 60_000,
+            "3 分钟" => 180_000,
+            "5 分钟" => 300_000,
+            _ => 0,
+        })
+        .unwrap_or(0);
+
     #[cfg(target_os = "macos")]
     {
         HIDE_ON_BLUR_ENABLED.store(initial_hide_on_blur, Ordering::Relaxed);
         SUPER_PANEL_ENABLED.store(initial_super_panel, Ordering::Relaxed);
+        SAVED_WINDOW_OPACITY_PCT.store(initial_opacity_pct, Ordering::Relaxed);
+        AUTO_CLEAR_THRESHOLD_MS.store(initial_clear_thresh_ms, Ordering::Relaxed);
         let _ = apply_macos_launch_at_login(initial_launch_at_login);
     }
 
@@ -5190,6 +5433,7 @@ fn main() {
             update_global_hotkey,
             set_window_always_on_top,
             sync_native_preferences,
+            mark_main_hidden_clean_state,
             record_item_usage,
             launch_system_app,
             reveal_in_finder,
@@ -5234,12 +5478,7 @@ fn main() {
             tauri::RunEvent::Reopen { .. } => {
                 let brought_detached = bring_all_detached_windows_to_front(app_handle, true);
                 if !brought_detached {
-                    if let Some(win) = app_handle.get_webview_window("main") {
-                        let _ = win.unminimize();
-                        let eval_script = build_window_shown_eval_script();
-                        summon_macos_overlay_on_current_space_and_screen(&win);
-                        let _ = win.eval(&eval_script);
-                    }
+                    reveal_main_window_cleanly(app_handle);
                 }
             }
             tauri::RunEvent::ExitRequested { api, .. } => {
