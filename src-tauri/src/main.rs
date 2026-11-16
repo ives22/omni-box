@@ -117,6 +117,11 @@ extern "C" {
         display_count: *mut u32,
     ) -> i32;
     fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *mut std::ffi::c_void;
+    fn CGRectMakeWithDictionaryRepresentation(
+        dict: *const std::ffi::c_void,
+        rect: *mut CGRect,
+    ) -> bool;
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
 }
@@ -605,11 +610,126 @@ fn configure_nswindow_overlay_props(ns_win: *mut std::ffi::c_void) {
         let sel_behavior = sel_registerName(b"setCollectionBehavior:\0".as_ptr() as _);
         send_void_usize(ns_win, sel_behavior, behavior);
 
-        // 5. NSPopUpMenuWindowLevel (101) — floats directly above full-screen spaces
+        // 5. NSModalPanelWindowLevel (8) — floats above normal & floating windows AND full-screen spaces
+        //    (via NSPanel + NonactivatingPanel + FullScreenAuxiliary), while staying BELOW macOS Input Method
+        //    (IME) candidate windows (`kCGDockWindowLevel = 20`) so Chinese/Japanese IME popups are never occluded!
         let sel_level = sel_registerName(b"setLevel:\0".as_ptr() as _);
-        send_void_isize(ns_win, sel_level, 101);
+        send_void_isize(ns_win, sel_level, 8);
 
         focus_webview_first_responder(ns_win);
+    }
+}
+
+/// Check whether a screen-space CoreGraphics click point lands inside an active macOS Input Method (IME)
+/// candidate popup or Character Viewer (Emoji) panel (`layer >= 19`) so clicking an IME candidate outside
+/// the compact 54px search bar never accidentally triggers blur-hide!
+#[cfg(target_os = "macos")]
+fn is_point_inside_ime_or_auxiliary_popup(pt: CGPoint) -> bool {
+    use std::ffi::{c_void, CStr};
+    unsafe {
+        // kCGWindowListOptionOnScreenOnly (1) | kCGWindowListExcludeDesktopElements (16)
+        let list = CGWindowListCopyWindowInfo(1 | 16, 0);
+        if list.is_null() {
+            return false;
+        }
+        let send_usize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
+            std::mem::transmute(objc_msgSend as *const ());
+        let send_id_usize: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let send_id_id: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let send_isize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize =
+            std::mem::transmute(objc_msgSend as *const ());
+        let send_cstr: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const std::os::raw::c_char =
+            std::mem::transmute(objc_msgSend as *const ());
+
+        let cls_str = objc_getClass(b"NSString\0".as_ptr() as _);
+        let sel_utf8 = sel_registerName(b"stringWithUTF8String:\0".as_ptr() as _);
+        let sel_count = sel_registerName(b"count\0".as_ptr() as _);
+        let sel_obj_at = sel_registerName(b"objectAtIndex:\0".as_ptr() as _);
+        let sel_obj_for_key = sel_registerName(b"objectForKey:\0".as_ptr() as _);
+        let sel_int_val = sel_registerName(b"integerValue\0".as_ptr() as _);
+        let sel_cstr = sel_registerName(b"UTF8String\0".as_ptr() as _);
+
+        let key_layer = send_id_id(cls_str, sel_utf8, b"kCGWindowLayer\0".as_ptr() as _);
+        let key_bounds = send_id_id(cls_str, sel_utf8, b"kCGWindowBounds\0".as_ptr() as _);
+        let key_owner = send_id_id(cls_str, sel_utf8, b"kCGWindowOwnerName\0".as_ptr() as _);
+
+        let count = send_usize(list, sel_count);
+        let mut hit_ime = false;
+
+        for i in 0..count {
+            let dict = send_id_usize(list, sel_obj_at, i);
+            if dict.is_null() {
+                continue;
+            }
+            let layer_num = send_id_id(dict, sel_obj_for_key, key_layer);
+            if layer_num.is_null() {
+                continue;
+            }
+            let layer = send_isize(layer_num, sel_int_val);
+            if layer < 19 {
+                continue;
+            }
+
+            let bounds_dict = send_id_id(dict, sel_obj_for_key, key_bounds);
+            if bounds_dict.is_null() {
+                continue;
+            }
+            let mut rect = CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: 0.0,
+                    height: 0.0,
+                },
+            };
+            if !CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut rect) {
+                continue;
+            }
+            if rect.size.width <= 1.0
+                || rect.size.height <= 1.0
+                || rect.size.height > 560.0
+                || pt.x < rect.origin.x
+                || pt.x > rect.origin.x + rect.size.width
+                || pt.y < rect.origin.y
+                || pt.y > rect.origin.y + rect.size.height
+            {
+                continue;
+            }
+
+            let owner_ns = send_id_id(dict, sel_obj_for_key, key_owner);
+            if !owner_ns.is_null() {
+                let c_ptr = send_cstr(owner_ns, sel_cstr);
+                if !c_ptr.is_null() {
+                    let owner = CStr::from_ptr(c_ptr).to_string_lossy();
+                    let lower = owner.to_lowercase();
+                    if owner.contains("输入")
+                        || owner.contains("字符")
+                        || owner.contains("表情")
+                        || owner.contains("搜狗")
+                        || owner.contains("微信输入")
+                        || owner.contains("鼠须管")
+                        || owner.contains("百度")
+                        || owner.contains("讯飞")
+                        || lower.contains("input")
+                        || lower.contains("scim")
+                        || lower.contains("tcim")
+                        || lower.contains("sogou")
+                        || lower.contains("wetype")
+                        || lower.contains("rime")
+                        || lower.contains("squirrel")
+                        || lower.contains("characterpalette")
+                        || lower.contains("emoji")
+                    {
+                        hit_ime = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        CFRelease(list);
+        hit_ime
     }
 }
 
@@ -1956,6 +2076,18 @@ fn set_window_always_on_top(pinned: bool, window: tauri::Window) -> Result<(), S
     {
         if window.label() == "main" {
             IS_PINNED_ON_TOP.store(pinned, Ordering::Relaxed);
+            if let Ok(ns_win) = window.ns_window() {
+                if !ns_win.is_null() {
+                    unsafe {
+                        use std::ffi::c_void;
+                        let send_void_isize: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) =
+                            std::mem::transmute(objc_msgSend as *const ());
+                        let sel_level = sel_registerName(b"setLevel:\0".as_ptr() as _);
+                        send_void_isize(ns_win, sel_level, 8);
+                    }
+                }
+            }
+            return Ok(());
         } else if let Ok(ns_win) = window.ns_window() {
             if !ns_win.is_null() {
                 unsafe {
@@ -2270,7 +2402,9 @@ fn spawn_macos_global_hotkey_listener(app_handle: AppHandle, hotkey_ref: Arc<Mut
                                                 && cocoa_x <= frame.origin.x + frame.size.width
                                                 && cocoa_y >= frame.origin.y
                                                 && cocoa_y <= frame.origin.y + frame.size.height;
-                                            if !inside {
+                                            if !inside
+                                                && !is_point_inside_ime_or_auxiliary_popup(mouse_pt)
+                                            {
                                                 stealth_hide_main_window(&handle_clone);
                                             }
                                         }

@@ -166,6 +166,15 @@ function handleTrafficClose() {
 }
 
 function handleKeyDown(e: KeyboardEvent) {
+  // Never hijack Enter, Space, ArrowUp/Down, Tab, or Escape while an IME (Chinese/Japanese/Korean)
+  // composition session is active — let macOS Input Method select/commit/cancel candidates cleanly!
+  if (
+    e.isComposing ||
+    e.keyCode === 229 ||
+    (window as unknown as { __omniboxIsImeComposing?: boolean }).__omniboxIsImeComposing
+  ) {
+    return
+  }
   if (!store.activePluginId) {
     if (e.key === 'ArrowDown') {
       e.preventDefault()
@@ -386,7 +395,6 @@ defineExpose({
           aria-label="全局命令搜索框"
           class="flex-1 h-full bg-transparent outline-none placeholder:text-slate-400/90 dark:placeholder:text-slate-500"
           :class="showTrafficLights ? 'text-[13.5px]' : 'text-[15px]'"
-          @input="(e) => (store.searchQuery = (e.target as HTMLInputElement).value)"
           @keydown="handleKeyDown"
         />
 

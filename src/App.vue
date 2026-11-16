@@ -51,6 +51,19 @@ const searchBarRef = ref<InstanceType<typeof SearchBar> | null>(null)
 let lastEscapeHandledAt = 0
 let lastCompactSpec = ''
 let isPreOcclusionResetting = false
+let isImeComposing = false
+let lastImeCompositionEndAt = 0
+
+function handleGlobalCompositionStart() {
+  isImeComposing = true
+  ;(window as unknown as { __omniboxIsImeComposing?: boolean }).__omniboxIsImeComposing = true
+}
+
+function handleGlobalCompositionEnd() {
+  isImeComposing = false
+  lastImeCompositionEndAt = Date.now()
+  ;(window as unknown as { __omniboxIsImeComposing?: boolean }).__omniboxIsImeComposing = false
+}
 
 function syncNativeHiddenCleanFlag() {
   if (!inTauri || store.isStandaloneWindow) return
@@ -260,6 +273,12 @@ function handleWindowShownWithContext(ctx?: WindowShownContext) {
 
 function triggerEscapeAction() {
   const now = Date.now()
+  // If the user pressed Escape to cancel an active Chinese/Japanese IME pre-edit string,
+  // let the OS Input Method handle it without hiding or clearing the OmniBox window!
+  if (isImeComposing || now - lastImeCompositionEndAt < 180) {
+    lastEscapeHandledAt = now
+    return
+  }
   if (now - lastEscapeHandledAt < 180) return
   lastEscapeHandledAt = now
 
@@ -308,6 +327,9 @@ function triggerEscapeAction() {
 }
 
 function handleGlobalKeydown(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229 || isImeComposing) {
+    return
+  }
   if (e.key === 'Escape') {
     e.preventDefault()
     triggerEscapeAction()
@@ -480,6 +502,8 @@ onMounted(async () => {
     syncCompactLauncherHeight(true)
   }
   window.addEventListener('keydown', handleGlobalKeydown, true)
+  window.addEventListener('compositionstart', handleGlobalCompositionStart, true)
+  window.addEventListener('compositionend', handleGlobalCompositionEnd, true)
 
   // Silently prewarm lazy-loaded workbench chunks after initial paint so opening any plugin is 0ms!
   setTimeout(() => {
@@ -501,6 +525,8 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleGlobalKeydown, true)
+  window.removeEventListener('compositionstart', handleGlobalCompositionStart, true)
+  window.removeEventListener('compositionend', handleGlobalCompositionEnd, true)
 })
 </script>
 
