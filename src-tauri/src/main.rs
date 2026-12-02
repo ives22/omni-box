@@ -602,11 +602,14 @@ fn configure_nswindow_overlay_props(ns_win: *mut std::ffi::c_void) {
             MAIN_PANEL_CONFIGURED.store(true, Ordering::Relaxed);
         }
 
-        // 4. NSWindowCollectionBehaviorCanJoinAllSpaces (1 << 0)
+        // 4. NSWindowCollectionBehaviorMoveToActiveSpace (1 << 1)
         //    | NSWindowCollectionBehaviorTransient (1 << 3)
         //    | NSWindowCollectionBehaviorIgnoresCycle (1 << 6)
         //    | NSWindowCollectionBehaviorFullScreenAuxiliary (1 << 8)
-        let behavior: usize = (1 << 0) | (1 << 3) | (1 << 6) | (1 << 8);
+        //    Use MoveToActiveSpace instead of CanJoinAllSpaces so the window stays ONLY in the desktop
+        //    Space where it was opened/maximized (never duplicating across all Spaces), while still
+        //    moving cleanly to the active Space / Full Screen Space whenever summoned via hotkey!
+        let behavior: usize = (1 << 1) | (1 << 3) | (1 << 6) | (1 << 8);
         let sel_behavior = sel_registerName(b"setCollectionBehavior:\0".as_ptr() as _);
         send_void_usize(ns_win, sel_behavior, behavior);
 
@@ -1948,10 +1951,10 @@ fn configure_standalone_nswindow(ns_win: *mut std::ffi::c_void, width: f64, heig
         send_void_bool(ns_win, sel_hides, 0);
 
         // 2. Participate in macOS Managed Window Cycle (Cmd+Tab, Cmd+~, Mission Control, Stage Manager)
+        //    Strictly stay in the Space where it was opened (like Chrome / VS Code / Finder):
         //    NSWindowCollectionBehaviorManaged (1 << 2)
         //    | NSWindowCollectionBehaviorParticipatesInCycle (1 << 5)
-        //    | NSWindowCollectionBehaviorFullScreenAuxiliary (1 << 8)
-        let behavior: usize = (1 << 2) | (1 << 5) | (1 << 8);
+        let behavior: usize = (1 << 2) | (1 << 5);
         let sel_behavior = sel_registerName(b"setCollectionBehavior:\0".as_ptr() as _);
         send_void_usize(ns_win, sel_behavior, behavior);
 
@@ -2273,6 +2276,27 @@ fn toggle_launcher_window(app_handle: &AppHandle) {
         let focused = win.is_focused().unwrap_or(false);
 
         #[cfg(target_os = "macos")]
+        let on_active_space = win
+            .ns_window()
+            .ok()
+            .map(|ns_win| {
+                if ns_win.is_null() {
+                    true
+                } else {
+                    unsafe {
+                        use std::ffi::c_void;
+                        let send_bool: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8 =
+                            std::mem::transmute(objc_msgSend as *const ());
+                        let sel_on_space = sel_registerName(b"isOnActiveSpace\0".as_ptr() as _);
+                        send_bool(ns_win, sel_on_space) != 0
+                    }
+                }
+            })
+            .unwrap_or(true);
+        #[cfg(not(target_os = "macos"))]
+        let on_active_space = true;
+
+        #[cfg(target_os = "macos")]
         let on_same_display = {
             let (cur_display_id, _, _) = get_mouse_display_bounds();
             let last_display_id = LAST_ACTIVE_DISPLAY_ID.load(Ordering::Relaxed);
@@ -2281,7 +2305,7 @@ fn toggle_launcher_window(app_handle: &AppHandle) {
         #[cfg(not(target_os = "macos"))]
         let on_same_display = true;
 
-        if visible && focused && on_same_display {
+        if visible && focused && on_active_space && on_same_display {
             stealth_hide_main_window(app_handle);
         } else {
             reveal_main_window_cleanly(app_handle);
