@@ -572,15 +572,17 @@ onUnmounted(() => {
 
     <!-- Main Container: 100% 1:1 Fill of Native Window in Tauri (Opacity handled natively via NSWindow setAlphaValue) -->
     <main
-      class="flex flex-col rounded-[16px] overflow-hidden transition-colors duration-150"
+      class="flex flex-col overflow-hidden transition-colors duration-150"
       :class="[
         inTauri
-          ? 'w-screen h-screen'
+          ? store.isWindowMaximized
+            ? 'w-screen h-screen rounded-[8px]'
+            : 'w-screen h-screen rounded-[16px]'
           : store.activePluginId || isRecentGridExpanded
             ? store.isWindowMaximized
-              ? 'w-[86vw] max-w-[2200px] h-[84vh] shadow-launcher'
-              : 'w-full max-w-[860px] h-[580px] shadow-launcher'
-            : 'w-full max-w-[860px] shadow-launcher',
+              ? 'w-[98vw] h-[94vh] rounded-[10px] shadow-launcher'
+              : 'w-full max-w-[860px] h-[580px] rounded-[16px] shadow-launcher'
+            : 'w-full max-w-[860px] rounded-[16px] shadow-launcher',
         store.isDark
           ? 'bg-[#0E131F] text-slate-100 border border-slate-700/80'
           : 'bg-[#F8FAFC] text-slate-900 border border-slate-300/90'

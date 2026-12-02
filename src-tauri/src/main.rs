@@ -1640,6 +1640,52 @@ fn get_window_display_bounds(cocoa_frame: CGRect) -> (u32, CGRect, f64) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn get_nswindow_screen_visible_frame(ns_win: *mut std::ffi::c_void) -> Option<CGRect> {
+    use std::ffi::c_void;
+    unsafe {
+        let send_id: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let send_rect: unsafe extern "C" fn(*mut c_void, *mut c_void) -> CGRect =
+            std::mem::transmute(objc_msgSend as *const ());
+
+        let mut screen = if !ns_win.is_null() {
+            let sel_screen = sel_registerName(b"screen\0".as_ptr() as _);
+            send_id(ns_win, sel_screen)
+        } else {
+            std::ptr::null_mut()
+        };
+
+        if screen.is_null() {
+            let screen_cls = objc_getClass(b"NSScreen\0".as_ptr() as _);
+            if !screen_cls.is_null() {
+                let sel_main = sel_registerName(b"mainScreen\0".as_ptr() as _);
+                screen = send_id(screen_cls, sel_main);
+            }
+        }
+        if screen.is_null() {
+            return None;
+        }
+
+        let sel_vis = sel_registerName(b"visibleFrame\0".as_ptr() as _);
+        let vis = send_rect(screen, sel_vis);
+        if vis.size.width > 200.0 && vis.size.height > 200.0 {
+            Some(CGRect {
+                origin: CGPoint {
+                    x: vis.origin.x.round(),
+                    y: vis.origin.y.round(),
+                },
+                size: CGSize {
+                    width: vis.size.width.round(),
+                    height: vis.size.height.round(),
+                },
+            })
+        } else {
+            None
+        }
+    }
+}
+
 #[tauri::command]
 fn resize_window(
     height: f64,
@@ -1700,52 +1746,61 @@ fn resize_window(
                             LAST_ACTIVE_DISPLAY_ID.store(display_id, Ordering::Relaxed);
                         }
                     } else if is_maximized {
-                        // Save pre-maximized compact frame once before expanding to screen-adaptive 86% x 84%
+                        // Save pre-maximized frame once before filling the current screen's visible work area
+                        // (excluding macOS menu bar & Dock, without entering native Full Screen Space)
                         if let Ok(mut map) = pre_maximized_frames_map().lock() {
                             map.entry(label.clone()).or_insert(old_frame);
                         }
-                        let (_, bounds, main_h) = get_window_display_bounds(old_frame);
-                        let max_w = (bounds.size.width * 0.86)
-                            .clamp(1120.0, (bounds.size.width - 48.0).max(860.0))
-                            .round();
-                        let max_h = (bounds.size.height * 0.84)
-                            .clamp(720.0, (bounds.size.height - 72.0).max(580.0))
-                            .round();
-
-                        let cg_x = bounds.origin.x + (bounds.size.width - max_w) / 2.0;
-                        let cg_top_y = bounds.origin.y + (bounds.size.height - max_h) * 0.46;
-                        let new_frame = CGRect {
-                            origin: CGPoint {
-                                x: cg_x.round(),
-                                y: (main_h - cg_top_y - max_h).round(),
-                            },
-                            size: CGSize {
-                                width: max_w,
-                                height: max_h,
-                            },
+                        let new_frame = if let Some(vis_frame) =
+                            get_nswindow_screen_visible_frame(ns_win)
+                        {
+                            vis_frame
+                        } else {
+                            let (_, bounds, main_h) = get_window_display_bounds(old_frame);
+                            let menu_bar_h = 32.0;
+                            let fill_w = bounds.size.width.round();
+                            let fill_h = (bounds.size.height - menu_bar_h).max(580.0).round();
+                            CGRect {
+                                origin: CGPoint {
+                                    x: bounds.origin.x.round(),
+                                    y: (main_h - (bounds.origin.y + menu_bar_h) - fill_h).round(),
+                                },
+                                size: CGSize {
+                                    width: fill_w,
+                                    height: fill_h,
+                                },
+                            }
                         };
                         send_set_frame(ns_win, sel_set_frame, new_frame, is_vis);
                     } else {
-                        // Check if restoring from maximized state back to compact size & original position
+                        // Check if restoring from maximized state back to pre-maximized size & position
                         let restored_from = pre_maximized_frames_map()
                             .lock()
                             .ok()
                             .and_then(|mut map| map.remove(&label));
 
                         if let Some(saved) = restored_from {
-                            let saved_top_y = saved.origin.y + saved.size.height;
-                            let new_x = if (saved.size.width - target_width).abs() <= 4.0 {
-                                saved.origin.x
+                            let restore_exact_saved = (label != "main" || height >= 400.0)
+                                && saved.size.width >= 600.0
+                                && saved.size.height >= 400.0;
+                            let new_frame = if restore_exact_saved {
+                                saved
                             } else {
-                                (saved.origin.x + (saved.size.width - target_width) / 2.0).round()
-                            };
-                            let new_y = (saved_top_y - height).round();
-                            let new_frame = CGRect {
-                                origin: CGPoint { x: new_x, y: new_y },
-                                size: CGSize {
-                                    width: target_width,
-                                    height,
-                                },
+                                let saved_top_y = saved.origin.y + saved.size.height;
+                                let new_x = if (saved.size.width - target_width).abs() <= 4.0 {
+                                    saved.origin.x
+                                } else {
+                                    (saved.origin.x + (saved.size.width - target_width) / 2.0)
+                                        .round()
+                                };
+                                let new_y = (saved_top_y - height).round();
+                                CGRect {
+                                    origin: CGPoint { x: new_x, y: new_y },
+                                    size: CGSize {
+                                        width: target_width,
+                                        height,
+                                    },
+                                }
                             };
                             send_set_frame(ns_win, sel_set_frame, new_frame, is_vis);
                         } else if (old_frame.size.width - target_width).abs() > 0.5
