@@ -187,23 +187,24 @@ extern "C" fn omnibox_standalone_can_become_main(
 }
 
 #[cfg(target_os = "macos")]
-fn get_or_register_standalone_window_class() -> *mut std::ffi::c_void {
+fn get_or_register_standalone_window_class(
+    orig_cls: *mut std::ffi::c_void,
+) -> *mut std::ffi::c_void {
     unsafe {
         let existing = objc_getClass(b"OmniBoxStandaloneWindow\0".as_ptr() as _);
         if !existing.is_null() {
             return existing;
         }
-        let nswin_cls = objc_getClass(b"NSWindow\0".as_ptr() as _);
+        // Subclass the window's actual TaoWindow class (NOT bare NSWindow!) so every TaoWindow ivar,
+        // delegate selector, and teardown/dealloc method stays 100% intact when the window closes!
+        let super_cls = if !orig_cls.is_null() {
+            orig_cls
+        } else {
+            objc_getClass(b"NSWindow\0".as_ptr() as _)
+        };
         let win_cls =
-            objc_allocateClassPair(nswin_cls, b"OmniBoxStandaloneWindow\0".as_ptr() as _, 0);
+            objc_allocateClassPair(super_cls, b"OmniBoxStandaloneWindow\0".as_ptr() as _, 0);
         if !win_cls.is_null() {
-            let _ = class_addIvar(
-                win_cls,
-                b"focusable\0".as_ptr() as _,
-                1,
-                0,
-                b"B\0".as_ptr() as _,
-            );
             let sel_key = sel_registerName(b"canBecomeKeyWindow\0".as_ptr() as _);
             let _ = class_addMethod(
                 win_cls,
@@ -1911,17 +1912,24 @@ fn close_current_window(window: tauri::Window, app_handle: AppHandle) -> Result<
         if let Ok(mut map) = pre_maximized_frames_map().lock() {
             map.remove(&label);
         }
-        if let Ok(ns_win) = window.ns_window() {
-            hide_nswindow_native(ns_win);
-        }
+        let handle_for_close = app_handle.clone();
+        let label_for_close = label.clone();
+        let _ = app_handle.run_on_main_thread(move || {
+            if let Some(w) = handle_for_close.get_webview_window(&label_for_close) {
+                if let Ok(ns_win) = w.ns_window() {
+                    hide_nswindow_native(ns_win);
+                }
+                let _ = w.close();
+            }
+            sync_macos_activation_policy(&handle_for_close, Some(&label_for_close));
+        });
+        return Ok(());
     }
-    let _ = window.close();
-
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "macos"))]
     {
-        sync_macos_activation_policy(&app_handle, Some(&label));
+        let _ = window.close();
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -1940,9 +1948,11 @@ fn configure_standalone_nswindow(ns_win: *mut std::ffi::c_void, width: f64, heig
         let send_set_frame: unsafe extern "C" fn(*mut c_void, *mut c_void, CGRect, i8) =
             std::mem::transmute(objc_msgSend as *const ());
 
-        // 0. Upgrade ISA to OmniBoxStandaloneWindow so canBecomeMainWindow == YES (required for Cmd+Tab & Dock!)
-        let standalone_cls = get_or_register_standalone_window_class();
-        if !standalone_cls.is_null() && object_getClass(ns_win) != standalone_cls {
+        // 0. Subclass TaoWindow into OmniBoxStandaloneWindow so canBecomeMainWindow == YES
+        //    while preserving all TaoWindow ivars & teardown selectors!
+        let cur_cls = object_getClass(ns_win);
+        let standalone_cls = get_or_register_standalone_window_class(cur_cls);
+        if !standalone_cls.is_null() && cur_cls != standalone_cls {
             let _ = object_setClass(ns_win, standalone_cls);
         }
 
