@@ -653,6 +653,16 @@ async function pasteToSide(side: 'left' | 'right') {
 }
 
 function handlePluginKeydown(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229) return
+
+  // Command+Enter (macOS) / Ctrl+Enter: Toggle between Edit mode and Highlighted Split Diff mode
+  if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key === 'Enter') {
+    e.preventDefault()
+    e.stopPropagation()
+    viewMode.value = viewMode.value === 'edit' ? 'split' : 'edit'
+    return
+  }
+
   if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
     const target = e.target as HTMLElement | null
     const isInput = target && (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT')
@@ -695,7 +705,8 @@ function handlePluginKeydown(e: KeyboardEvent) {
         >
           <button
             type="button"
-            class="px-2.5 py-1 rounded-lg font-medium cursor-pointer transition-all"
+            title="高亮差异对比 (⌘↵)"
+            class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-medium cursor-pointer transition-all"
             :class="
               viewMode === 'split'
                 ? 'bg-indigo-600 text-white shadow-2xs'
@@ -703,10 +714,21 @@ function handlePluginKeydown(e: KeyboardEvent) {
             "
             @click="viewMode = 'split'"
           >
-            高亮差异对比
+            <span>高亮差异对比</span>
+            <kbd
+              class="text-[10px] font-mono px-1 py-0.2 rounded"
+              :class="
+                viewMode === 'split'
+                  ? 'bg-white/20 text-white/95'
+                  : 'bg-slate-300/60 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+              "
+            >
+              ⌘↵
+            </kbd>
           </button>
           <button
             type="button"
+            title="编辑源文本 (⌘↵ 切换)"
             class="px-2.5 py-1 rounded-lg font-medium cursor-pointer transition-all"
             :class="
               viewMode === 'edit'
