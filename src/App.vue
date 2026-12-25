@@ -113,7 +113,8 @@ function syncCompactLauncherHeight(isInitial = false, shouldFocus = true) {
       height: targetHeight,
       resizable,
       initPosition: isInitial,
-      maximized
+      maximized,
+      adaptiveRole: 'launcher'
     })
       .then(() => {
         if (shouldFocus && !store.activePluginId) {
@@ -124,32 +125,39 @@ function syncCompactLauncherHeight(isInitial = false, shouldFocus = true) {
   })
 }
 
+let lastStandaloneMaximized = false
+
 // Transitioning into/out of settings or plugins:
-// Keep exact same width (860px) and top-left position by default;
-// When double-clicked / maximized, expand to 86% x 84% of current display and restore on second double-click!
+// Dynamically adapt window dimensions to the active display's visibleFrame (compact on laptop screens, spacious on 2K/4K monitors);
+// When double-clicked / maximized, fill current display's visibleFrame and restore cleanly on second double-click!
 watch(
   [() => store.activePluginId, () => store.isWindowMaximized],
   ([newPluginId, isMax]) => {
     if (!inTauri || isPreOcclusionResetting) return
     syncNativeHiddenCleanFlag()
     if (store.isStandaloneWindow) {
-      invoke('resize_window', {
-        width: 1040,
-        height: 680,
-        resizable: true,
-        initPosition: false,
-        maximized: isMax
-      }).catch(() => {})
+      if (isMax !== lastStandaloneMaximized) {
+        lastStandaloneMaximized = isMax
+        invoke('resize_window', {
+          width: 1040,
+          height: 680,
+          resizable: true,
+          initPosition: false,
+          maximized: isMax,
+          adaptiveRole: 'standalone'
+        }).catch(() => {})
+      }
       return
     }
     if (newPluginId) {
       lastCompactSpec = ''
       invoke('resize_window', {
-        width: 860,
-        height: 580,
+        width: 920,
+        height: 610,
         resizable: true,
         initPosition: false,
-        maximized: isMax
+        maximized: isMax,
+        adaptiveRole: 'workbench'
       }).catch(() => {})
     } else {
       syncCompactLauncherHeight(false)
@@ -207,11 +215,12 @@ function syncWindowSizeWithCurrentState(isInitial = false) {
   if (!inTauri) return
   if (store.activePluginId) {
     invoke('resize_window', {
-      width: store.isStandaloneWindow ? 1040 : 860,
-      height: store.isStandaloneWindow ? 680 : 580,
+      width: store.isStandaloneWindow ? 1040 : 920,
+      height: store.isStandaloneWindow ? 680 : 610,
       resizable: true,
       initPosition: false,
-      maximized: store.isWindowMaximized
+      maximized: store.isWindowMaximized,
+      adaptiveRole: store.isStandaloneWindow ? 'standalone' : 'workbench'
     }).catch(() => {})
   } else {
     syncCompactLauncherHeight(isInitial)
@@ -610,8 +619,8 @@ onUnmounted(() => {
           : store.activePluginId || isRecentGridExpanded
             ? store.isWindowMaximized
               ? 'w-[98vw] h-[94vh] rounded-[10px] shadow-launcher'
-              : 'w-full max-w-[860px] h-[580px] rounded-[16px] shadow-launcher'
-            : 'w-full max-w-[860px] rounded-[16px] shadow-launcher',
+              : 'w-[min(92vw,1434px)] lg:w-[60vw] min-w-[860px] h-[min(86vh,940px)] min-h-[610px] rounded-[16px] shadow-launcher'
+            : 'w-[min(92vw,972px)] rounded-[16px] shadow-launcher',
         store.isDark
           ? 'bg-[#0E131F] text-slate-100 border border-slate-700/80'
           : 'bg-[#F8FAFC] text-slate-900 border border-slate-300/90'

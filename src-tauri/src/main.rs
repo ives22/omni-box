@@ -707,7 +707,154 @@ fn get_mouse_display_bounds() -> (u32, CGRect, f64) {
     }
 }
 
-/// Move NSWindow to the golden spot (centered horizontally, 20% from top) of the screen where the mouse currently is.
+#[cfg(target_os = "macos")]
+fn round_even(v: f64) -> f64 {
+    (v / 2.0).round() * 2.0
+}
+
+/// Adaptive width for the compact search bar / Super Panel / AI Quick Ask:
+/// - 14" MacBook (1512w) -> 860px
+/// - 2K Monitor (2560w)  -> 972px
+/// - 4K / Ultrawide      -> max 1000px
+#[cfg(target_os = "macos")]
+fn compute_adaptive_search_width(screen_w: f64) -> f64 {
+    round_even((screen_w * 0.38).clamp(860.0, 1000.0))
+}
+
+/// Adaptive `(width, height)` for embedded Workbench plugins & User Center:
+/// - 14" MacBook (vis 1512x900)   -> 920 x 610
+/// - 16" MacBook (vis 1728x1035)  -> 968 x 684
+/// - 1080p Display (vis 1920x1000)-> 1076 x 660
+/// - 2K Monitor (vis 2560x1440)   -> 1434 x 940
+/// - 4K / Ultrawide               -> max 1480 x 940
+#[cfg(target_os = "macos")]
+fn compute_adaptive_workbench_size(vis_w: f64, vis_h: f64) -> (f64, f64) {
+    let max_safe_w = (vis_w - 64.0).max(820.0);
+    let max_safe_h = (vis_h - 56.0).max(540.0);
+    let w = round_even((vis_w * 0.56).clamp(920.0, 1480.0).min(max_safe_w));
+    let h = round_even((vis_h * 0.66).clamp(610.0, 940.0).min(max_safe_h));
+    (w, h)
+}
+
+/// Adaptive `(width, height)` for `⌘D` Standalone Detached Tool Windows:
+/// - 14" MacBook (vis 1512x900)  -> 1040 x 680
+/// - 2K Monitor (vis 2560x1440)  -> 1588 x 1020
+/// - 4K / Ultrawide              -> max 1620 x 1020
+#[cfg(target_os = "macos")]
+fn compute_adaptive_standalone_size(vis_w: f64, vis_h: f64) -> (f64, f64) {
+    let max_safe_w = (vis_w - 64.0).max(900.0);
+    let max_safe_h = (vis_h - 56.0).max(600.0);
+    let w = round_even((vis_w * 0.62).clamp(1040.0, 1620.0).min(max_safe_w));
+    let h = round_even((vis_h * 0.72).clamp(680.0, 1020.0).min(max_safe_h));
+    (w, h)
+}
+
+/// Return Cocoa `(screen_frame, visible_frame)` for the `NSScreen` currently under the mouse cursor.
+/// Must be called on the AppKit main thread.
+#[cfg(target_os = "macos")]
+fn get_mouse_nsscreen_frames() -> Option<(CGRect, CGRect)> {
+    use std::ffi::c_void;
+    unsafe {
+        let cls_event = objc_getClass(b"NSEvent\0".as_ptr() as _);
+        let cls_screen = objc_getClass(b"NSScreen\0".as_ptr() as _);
+        if cls_event.is_null() || cls_screen.is_null() {
+            return None;
+        }
+        let send_pt: unsafe extern "C" fn(*mut c_void, *mut c_void) -> CGPoint =
+            std::mem::transmute(objc_msgSend as *const ());
+        let send_id: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let send_usize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
+            std::mem::transmute(objc_msgSend as *const ());
+        let send_id_usize: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let send_rect: unsafe extern "C" fn(*mut c_void, *mut c_void) -> CGRect =
+            std::mem::transmute(objc_msgSend as *const ());
+
+        let sel_mouse = sel_registerName(b"mouseLocation\0".as_ptr() as _);
+        let mouse_pt = send_pt(cls_event, sel_mouse);
+
+        let sel_screens = sel_registerName(b"screens\0".as_ptr() as _);
+        let screens = send_id(cls_screen, sel_screens);
+        if screens.is_null() {
+            return None;
+        }
+        let sel_count = sel_registerName(b"count\0".as_ptr() as _);
+        let sel_obj_at = sel_registerName(b"objectAtIndex:\0".as_ptr() as _);
+        let sel_frame = sel_registerName(b"frame\0".as_ptr() as _);
+        let sel_vis = sel_registerName(b"visibleFrame\0".as_ptr() as _);
+
+        let count = send_usize(screens, sel_count);
+        let mut matched_screen: *mut c_void = std::ptr::null_mut();
+        for i in 0..count {
+            let scr = send_id_usize(screens, sel_obj_at, i);
+            if scr.is_null() {
+                continue;
+            }
+            let f = send_rect(scr, sel_frame);
+            if mouse_pt.x >= f.origin.x
+                && mouse_pt.x <= f.origin.x + f.size.width
+                && mouse_pt.y >= f.origin.y
+                && mouse_pt.y <= f.origin.y + f.size.height
+            {
+                matched_screen = scr;
+                break;
+            }
+        }
+        if matched_screen.is_null() {
+            let sel_main = sel_registerName(b"mainScreen\0".as_ptr() as _);
+            matched_screen = send_id(cls_screen, sel_main);
+            if matched_screen.is_null() && count > 0 {
+                matched_screen = send_id_usize(screens, sel_obj_at, 0);
+            }
+        }
+        if matched_screen.is_null() {
+            return None;
+        }
+        let f = send_rect(matched_screen, sel_frame);
+        let v = send_rect(matched_screen, sel_vis);
+        if f.size.width > 200.0 && v.size.width > 200.0 {
+            Some((f, v))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn fallback_cocoa_visible_from_cg(bounds: CGRect, main_h: f64) -> CGRect {
+    let menu_h = 28.0;
+    let vis_h = (bounds.size.height - menu_h).max(540.0);
+    CGRect {
+        origin: CGPoint {
+            x: bounds.origin.x.round(),
+            y: (main_h - (bounds.origin.y + menu_h) - vis_h).round(),
+        },
+        size: CGSize {
+            width: bounds.size.width.round(),
+            height: vis_h.round(),
+        },
+    }
+}
+
+/// Center workbench horizontally and place at golden upper-center (`58%` lower whitespace, `42%` upper whitespace)
+/// inside the display's `visibleFrame`, guaranteeing zero collision with macOS menu bar or Dock.
+#[cfg(target_os = "macos")]
+fn cocoa_golden_workbench_frame(vis: CGRect, win_w: f64, win_h: f64) -> CGRect {
+    let x = (vis.origin.x + (vis.size.width - win_w) / 2.0).round();
+    let rem_h = (vis.size.height - win_h).max(0.0);
+    let y = (vis.origin.y + rem_h * 0.58).round();
+    CGRect {
+        origin: CGPoint { x, y },
+        size: CGSize {
+            width: win_w,
+            height: win_h,
+        },
+    }
+}
+
+/// Move NSWindow to the golden spot of the screen where the mouse currently is,
+/// automatically re-adapting window dimensions when crossing between laptop and external 2K/4K displays!
 #[cfg(target_os = "macos")]
 fn place_nswindow_on_active_mouse_screen(ns_win: *mut std::ffi::c_void, reset_compact: bool) -> u32 {
     use std::ffi::c_void;
@@ -715,6 +862,11 @@ fn place_nswindow_on_active_mouse_screen(ns_win: *mut std::ffi::c_void, reset_co
     if ns_win.is_null() {
         return display_id;
     }
+    let prev_display_id = LAST_ACTIVE_DISPLAY_ID.load(Ordering::Relaxed);
+    let vis = get_mouse_nsscreen_frames()
+        .map(|(_, v)| v)
+        .unwrap_or_else(|| fallback_cocoa_visible_from_cg(bounds, main_h));
+
     unsafe {
         let send_rect: unsafe extern "C" fn(*mut c_void, *mut c_void) -> CGRect =
             std::mem::transmute(objc_msgSend as *const ());
@@ -723,53 +875,61 @@ fn place_nswindow_on_active_mouse_screen(ns_win: *mut std::ffi::c_void, reset_co
 
         let sel_frame = sel_registerName(b"frame\0".as_ptr() as _);
         let cur_frame = send_rect(ns_win, sel_frame);
-        let win_w = if reset_compact {
-            860.0
-        } else if cur_frame.size.width > 100.0 {
-            cur_frame.size.width
+        let is_workbench_mode = !reset_compact
+            && (cur_frame.size.height >= 480.0 || WORKBENCH_HAS_ACTIVE_TOOL.load(Ordering::Relaxed));
+
+        let new_frame = if is_workbench_mode {
+            let cur_cx = cur_frame.origin.x + cur_frame.size.width / 2.0;
+            let on_target_screen = cur_cx >= vis.origin.x
+                && cur_cx <= vis.origin.x + vis.size.width
+                && cur_frame.size.width <= vis.size.width + 2.0
+                && cur_frame.size.height <= vis.size.height + 2.0;
+
+            if prev_display_id == display_id && on_target_screen && cur_frame.size.width >= 800.0 {
+                // Already properly positioned & sized on this exact display -> zero jitter fast-path!
+                LAST_ACTIVE_DISPLAY_ID.store(display_id, Ordering::Relaxed);
+                return display_id;
+            }
+
+            // Crossed to a different monitor (e.g. 1512x982 laptop <-> 2560x1440 2K monitor):
+            // Clear stale pre-maximized frame from the old screen and re-adapt to the new monitor's golden size!
+            if let Ok(mut map) = pre_maximized_frames_map().lock() {
+                map.remove("main");
+            }
+            let (adap_w, adap_h) = compute_adaptive_workbench_size(vis.size.width, vis.size.height);
+            cocoa_golden_workbench_frame(vis, adap_w, adap_h)
         } else {
-            860.0
-        };
-        let win_h = if reset_compact {
-            172.0
-        } else if cur_frame.size.height > 40.0 {
-            cur_frame.size.height
-        } else {
-            172.0
+            let win_w = compute_adaptive_search_width(bounds.size.width);
+            let win_h = if reset_compact {
+                172.0
+            } else if cur_frame.size.height > 40.0 {
+                cur_frame.size.height
+            } else {
+                172.0
+            };
+            let cg_x = bounds.origin.x + (bounds.size.width - win_w) / 2.0;
+            let cg_top_y = bounds.origin.y + bounds.size.height * 0.20;
+            CGRect {
+                origin: CGPoint {
+                    x: cg_x.round(),
+                    y: (main_h - cg_top_y - win_h).round(),
+                },
+                size: CGSize {
+                    width: win_w,
+                    height: win_h,
+                },
+            }
         };
 
-        // CoreGraphics top-left coordinate on the target monitor
-        let cg_x = bounds.origin.x + (bounds.size.width - win_w) / 2.0;
-        let cg_top_y = if win_h > bounds.size.height * 0.70 {
-            bounds.origin.y + (bounds.size.height - win_h) * 0.46
-        } else {
-            bounds.origin.y + bounds.size.height * 0.20
-        };
-
-        // Convert to Cocoa bottom-left origin coordinate (main screen bottom-left is 0,0)
-        let cocoa_x = cg_x.round();
-        let cocoa_y = (main_h - cg_top_y - win_h).round();
-
-        // Fast-path skip: if window is already at the exact target monitor & frame, avoid expensive WindowServer setFrame:display:!
-        if (cur_frame.origin.x - cocoa_x).abs() < 1.0
-            && (cur_frame.origin.y - cocoa_y).abs() < 1.0
-            && (cur_frame.size.width - win_w).abs() < 1.0
-            && (cur_frame.size.height - win_h).abs() < 1.0
+        if (cur_frame.origin.x - new_frame.origin.x).abs() < 1.0
+            && (cur_frame.origin.y - new_frame.origin.y).abs() < 1.0
+            && (cur_frame.size.width - new_frame.size.width).abs() < 1.0
+            && (cur_frame.size.height - new_frame.size.height).abs() < 1.0
         {
             LAST_ACTIVE_DISPLAY_ID.store(display_id, Ordering::Relaxed);
             return display_id;
         }
 
-        let new_frame = CGRect {
-            origin: CGPoint {
-                x: cocoa_x,
-                y: cocoa_y,
-            },
-            size: CGSize {
-                width: win_w,
-                height: win_h,
-            },
-        };
         let sel_set_frame = sel_registerName(b"setFrame:display:\0".as_ptr() as _);
         send_set_frame(ns_win, sel_set_frame, new_frame, 1);
     }
@@ -1069,43 +1229,70 @@ pub(crate) fn open_workbench_entry(
     WORKBENCH_HAS_ACTIVE_TOOL.store(is_tool, Ordering::Relaxed);
     MAIN_HIDDEN_CLEAN_IDLE.store(false, Ordering::Relaxed);
 
+    if let Ok(mut map) = pre_maximized_frames_map().lock() {
+        map.remove("main");
+    }
+
     if let Some(win) = app_handle.get_webview_window("main") {
         let _ = win.unminimize();
         restore_main_window_alpha_and_seq(&win);
 
-        let target_h = if ai_quick_question.is_some() && plugin_id.is_none() {
-            370.0
-        } else {
-            580.0
-        };
+        let is_ai_quick_only =
+            ai_quick_question.is_some() && plugin_id.is_none() && ext_plugin_id.is_none();
+        let (display_id, bounds, main_h) = get_mouse_display_bounds();
+        let vis = get_mouse_nsscreen_frames()
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| fallback_cocoa_visible_from_cg(bounds, main_h));
 
         if let Ok(ns_win) = win.ns_window() {
             if !ns_win.is_null() {
                 configure_nswindow_overlay_props(ns_win);
-                if has_anchor {
-                    unsafe {
-                        use std::ffi::c_void;
-                        let send_set_frame: unsafe extern "C" fn(
-                            *mut c_void,
-                            *mut c_void,
-                            CGRect,
-                            i8,
-                        ) = std::mem::transmute(objc_msgSend as *const ());
-                        let sel_set_frame = sel_registerName(b"setFrame:display:\0".as_ptr() as _);
-                        let new_frame = CGRect {
-                            origin: CGPoint {
-                                x: anchor_x.round(),
-                                y: (anchor_top_y - target_h).round(),
-                            },
-                            size: CGSize {
-                                width: 860.0,
-                                height: target_h,
-                            },
-                        };
-                        send_set_frame(ns_win, sel_set_frame, new_frame, 1);
-                    }
-                } else {
-                    place_nswindow_on_active_mouse_screen(ns_win, false);
+                unsafe {
+                    use std::ffi::c_void;
+                    let send_set_frame: unsafe extern "C" fn(
+                        *mut c_void,
+                        *mut c_void,
+                        CGRect,
+                        i8,
+                    ) = std::mem::transmute(objc_msgSend as *const ());
+                    let sel_set_frame = sel_registerName(b"setFrame:display:\0".as_ptr() as _);
+
+                    let new_frame = if is_ai_quick_only {
+                        let target_w = compute_adaptive_search_width(bounds.size.width);
+                        let target_h = 390.0;
+                        if has_anchor {
+                            CGRect {
+                                origin: CGPoint {
+                                    x: anchor_x.round(),
+                                    y: (anchor_top_y - target_h).round(),
+                                },
+                                size: CGSize {
+                                    width: target_w,
+                                    height: target_h,
+                                },
+                            }
+                        } else {
+                            let cg_x = bounds.origin.x + (bounds.size.width - target_w) / 2.0;
+                            let cg_top_y = bounds.origin.y + bounds.size.height * 0.20;
+                            CGRect {
+                                origin: CGPoint {
+                                    x: cg_x.round(),
+                                    y: (main_h - cg_top_y - target_h).round(),
+                                },
+                                size: CGSize {
+                                    width: target_w,
+                                    height: target_h,
+                                },
+                            }
+                        }
+                    } else {
+                        let (adap_w, adap_h) =
+                            compute_adaptive_workbench_size(vis.size.width, vis.size.height);
+                        cocoa_golden_workbench_frame(vis, adap_w, adap_h)
+                    };
+
+                    send_set_frame(ns_win, sel_set_frame, new_frame, 1);
+                    LAST_ACTIVE_DISPLAY_ID.store(display_id, Ordering::Relaxed);
                 }
             }
         }
@@ -1890,6 +2077,7 @@ fn resize_window(
     _resizable: Option<bool>,
     init_position: Option<bool>,
     maximized: Option<bool>,
+    adaptive_role: Option<String>,
     window: tauri::Window,
 ) -> Result<(), String> {
     let target_width = width.unwrap_or(860.0);
@@ -1920,21 +2108,44 @@ fn resize_window(
                         0
                     };
 
+                    let (_, win_bounds, win_main_h) = get_window_display_bounds(old_frame);
+                    let vis_opt = get_nswindow_screen_visible_frame(ns_win);
+                    let vis = vis_opt
+                        .unwrap_or_else(|| fallback_cocoa_visible_from_cg(win_bounds, win_main_h));
+
+                    let (resolved_w, resolved_h) = match adaptive_role.as_deref() {
+                        Some("workbench") => {
+                            compute_adaptive_workbench_size(vis.size.width, vis.size.height)
+                        }
+                        Some("standalone") => {
+                            compute_adaptive_standalone_size(vis.size.width, vis.size.height)
+                        }
+                        Some("launcher") => {
+                            (compute_adaptive_search_width(win_bounds.size.width), height)
+                        }
+                        _ => (target_width, height),
+                    };
+
                     if init_position.unwrap_or(false) {
                         if let Ok(mut map) = pre_maximized_frames_map().lock() {
                             map.remove(&label);
                         }
                         let (display_id, bounds, main_h) = get_mouse_display_bounds();
-                        let cg_x = bounds.origin.x + (bounds.size.width - target_width) / 2.0;
+                        let init_w = if adaptive_role.as_deref() == Some("launcher") {
+                            compute_adaptive_search_width(bounds.size.width)
+                        } else {
+                            resolved_w
+                        };
+                        let cg_x = bounds.origin.x + (bounds.size.width - init_w) / 2.0;
                         let cg_top_y = bounds.origin.y + bounds.size.height * 0.20;
                         let new_frame = CGRect {
                             origin: CGPoint {
                                 x: cg_x.round(),
-                                y: (main_h - cg_top_y - height).round(),
+                                y: (main_h - cg_top_y - resolved_h).round(),
                             },
                             size: CGSize {
-                                width: target_width,
-                                height,
+                                width: init_w,
+                                height: resolved_h,
                             },
                         };
                         send_set_frame(ns_win, sel_set_frame, new_frame, 1);
@@ -1948,26 +2159,7 @@ fn resize_window(
                         if let Ok(mut map) = pre_maximized_frames_map().lock() {
                             map.entry(label.clone()).or_insert(old_frame);
                         }
-                        let new_frame = if let Some(vis_frame) =
-                            get_nswindow_screen_visible_frame(ns_win)
-                        {
-                            vis_frame
-                        } else {
-                            let (_, bounds, main_h) = get_window_display_bounds(old_frame);
-                            let menu_bar_h = 32.0;
-                            let fill_w = bounds.size.width.round();
-                            let fill_h = (bounds.size.height - menu_bar_h).max(580.0).round();
-                            CGRect {
-                                origin: CGPoint {
-                                    x: bounds.origin.x.round(),
-                                    y: (main_h - (bounds.origin.y + menu_bar_h) - fill_h).round(),
-                                },
-                                size: CGSize {
-                                    width: fill_w,
-                                    height: fill_h,
-                                },
-                            }
-                        };
+                        let new_frame = vis_opt.unwrap_or(vis);
                         send_set_frame(ns_win, sel_set_frame, new_frame, is_vis);
                     } else {
                         // Check if restoring from maximized state back to pre-maximized size & position
@@ -1977,47 +2169,55 @@ fn resize_window(
                             .and_then(|mut map| map.remove(&label));
 
                         if let Some(saved) = restored_from {
-                            let restore_exact_saved = (label != "main" || height >= 400.0)
+                            let restore_exact_saved = (label != "main" || resolved_h >= 400.0)
                                 && saved.size.width >= 600.0
                                 && saved.size.height >= 400.0;
                             let new_frame = if restore_exact_saved {
                                 saved
                             } else {
                                 let saved_top_y = saved.origin.y + saved.size.height;
-                                let new_x = if (saved.size.width - target_width).abs() <= 4.0 {
+                                let new_x = if (saved.size.width - resolved_w).abs() <= 4.0 {
                                     saved.origin.x
                                 } else {
-                                    (saved.origin.x + (saved.size.width - target_width) / 2.0)
+                                    (saved.origin.x + (saved.size.width - resolved_w) / 2.0)
                                         .round()
                                 };
-                                let new_y = (saved_top_y - height).round();
+                                let new_y = (saved_top_y - resolved_h).round();
                                 CGRect {
                                     origin: CGPoint { x: new_x, y: new_y },
                                     size: CGSize {
-                                        width: target_width,
-                                        height,
+                                        width: resolved_w,
+                                        height: resolved_h,
                                     },
                                 }
                             };
                             send_set_frame(ns_win, sel_set_frame, new_frame, is_vis);
-                        } else if (old_frame.size.width - target_width).abs() > 0.5
-                            || (old_frame.size.height - height).abs() > 0.5
+                        } else if (old_frame.size.width - resolved_w).abs() > 1.0
+                            || (old_frame.size.height - resolved_h).abs() > 1.0
                         {
-                            // Normal height/width transition while keeping top edge anchored
-                            let top_y = old_frame.origin.y + old_frame.size.height;
-                            let new_x = if (old_frame.size.width - target_width).abs() <= 2.0 {
-                                old_frame.origin.x
+                            let new_frame = if adaptive_role.as_deref() == Some("workbench")
+                                && old_frame.size.height < 480.0
+                            {
+                                // Expanding from compact Super Panel / AI Quick Ask into a full Workbench tool
+                                cocoa_golden_workbench_frame(vis, resolved_w, resolved_h)
                             } else {
-                                (old_frame.origin.x + (old_frame.size.width - target_width) / 2.0)
-                                    .round()
-                            };
-                            let new_y = (top_y - height).round();
-                            let new_frame = CGRect {
-                                origin: CGPoint { x: new_x, y: new_y },
-                                size: CGSize {
-                                    width: target_width,
-                                    height,
-                                },
+                                // Smooth top-anchored & horizontally centered transition, clamped inside display bottom
+                                let top_y = old_frame.origin.y + old_frame.size.height;
+                                let new_x = if (old_frame.size.width - resolved_w).abs() <= 2.0 {
+                                    old_frame.origin.x
+                                } else {
+                                    (old_frame.origin.x + (old_frame.size.width - resolved_w) / 2.0)
+                                        .round()
+                                };
+                                let min_y = (vis.origin.y + 12.0).round();
+                                let new_y = (top_y - resolved_h).round().max(min_y);
+                                CGRect {
+                                    origin: CGPoint { x: new_x, y: new_y },
+                                    size: CGSize {
+                                        width: resolved_w,
+                                        height: resolved_h,
+                                    },
+                                }
                             };
                             send_set_frame(ns_win, sel_set_frame, new_frame, is_vis);
                         }
@@ -2030,6 +2230,7 @@ fn resize_window(
 
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = adaptive_role;
         let scale = window.scale_factor().unwrap_or(2.0);
         let new_phys_w = (target_width * scale).round() as u32;
         let new_phys_h = (height * scale).round() as u32;
@@ -2163,16 +2364,27 @@ fn configure_standalone_nswindow(ns_win: *mut std::ffi::c_void, width: f64, heig
         let sel_level = sel_registerName(b"setLevel:\0".as_ptr() as _);
         send_void_isize(ns_win, sel_level, 0);
 
-        // 4. Center on the current active mouse display
+        // 4. Adaptive sizing & golden centering on the current active mouse display's visibleFrame
         let (_, bounds, main_h) = get_mouse_display_bounds();
-        let cg_x = bounds.origin.x + (bounds.size.width - width) / 2.0;
-        let cg_top_y = bounds.origin.y + (bounds.size.height - height) * 0.42;
+        let vis = get_mouse_nsscreen_frames()
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| fallback_cocoa_visible_from_cg(bounds, main_h));
+        let (adap_w, adap_h) = if width > 0.0 && height > 0.0 {
+            compute_adaptive_standalone_size(vis.size.width, vis.size.height)
+        } else {
+            (1040.0, 680.0)
+        };
+        let cocoa_x = (vis.origin.x + (vis.size.width - adap_w) / 2.0).round();
+        let cocoa_y = (vis.origin.y + (vis.size.height - adap_h).max(0.0) * 0.56).round();
         let new_frame = CGRect {
             origin: CGPoint {
-                x: cg_x.round(),
-                y: (main_h - cg_top_y - height).round(),
+                x: cocoa_x,
+                y: cocoa_y,
             },
-            size: CGSize { width, height },
+            size: CGSize {
+                width: adap_w,
+                height: adap_h,
+            },
         };
         let sel_set_frame = sel_registerName(b"setFrame:display:\0".as_ptr() as _);
         send_set_frame(ns_win, sel_set_frame, new_frame, 1);
@@ -2269,14 +2481,22 @@ async fn spawn_detached_plugin_window(
         let _ = app_handle.set_activation_policy(tauri::ActivationPolicy::Regular);
     }
 
-    // 1. Build a truly independent WebviewWindow first (default always_on_top = false)
+    // 1. Build a truly independent WebviewWindow with adaptive initial dimensions for the active display
+    #[cfg(target_os = "macos")]
+    let (init_standalone_w, init_standalone_h) = {
+        let (_, b, _) = get_mouse_display_bounds();
+        compute_adaptive_standalone_size(b.size.width, (b.size.height - 32.0).max(600.0))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (init_standalone_w, init_standalone_h) = (1040.0, 680.0);
+
     let win = tauri::WebviewWindowBuilder::new(
         &app_handle,
         &label,
         tauri::WebviewUrl::App(url_str.into()),
     )
     .title(&title)
-    .inner_size(1040.0, 680.0)
+    .inner_size(init_standalone_w, init_standalone_h)
     .min_inner_size(720.0, 480.0)
     .resizable(true)
     .minimizable(true)
@@ -2308,7 +2528,7 @@ async fn spawn_detached_plugin_window(
     let _ = app_handle.run_on_main_thread(move || {
         #[cfg(target_os = "macos")]
         if let Ok(ns_win) = win_clone.ns_window() {
-            configure_standalone_nswindow(ns_win, 1040.0, 680.0);
+            configure_standalone_nswindow(ns_win, init_standalone_w, init_standalone_h);
         }
 
         if let Some(main_win) = handle_for_main.get_webview_window("main") {

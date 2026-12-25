@@ -512,10 +512,48 @@ static OBNativeLauncherController *g_launcherCtrl = nil;
     return [NSScreen mainScreen] ?: [NSScreen screens].firstObject;
 }
 
+- (CGFloat)adaptiveWidthForScreen:(NSScreen *)scr {
+    CGFloat sw = scr ? scr.frame.size.width : 1440.0;
+    CGFloat clamped = fmin(1000.0, fmax(860.0, sw * 0.38));
+    return round(clamped / 2.0) * 2.0;
+}
+
+- (CGFloat)adaptiveExpandedHeightForScreen:(NSScreen *)scr {
+    CGFloat vh = scr ? scr.visibleFrame.size.height : 900.0;
+    CGFloat clamped = fmin(820.0, fmax(580.0, vh * 0.62));
+    return round(clamped / 2.0) * 2.0;
+}
+
+- (NSScreen *)activeScreenForReposition:(BOOL)reposition {
+    if (reposition || !self.panel || self.panel.frame.size.width < 100.0) {
+        return [self screenUnderMouse];
+    }
+    return self.panel.screen ?: [self screenUnderMouse];
+}
+
+- (CGFloat)resolvedPanelWidthForReposition:(BOOL)reposition {
+    if (reposition || !self.panel || self.panel.frame.size.width < 100.0) {
+        return [self adaptiveWidthForScreen:[self screenUnderMouse]];
+    }
+    return fmax(860.0, round(self.panel.frame.size.width));
+}
+
+- (void)layoutHeaderSubviewsForWidth:(CGFloat)winW {
+    self.headerView.frame = NSMakeRect(0, 0, winW, 52);
+    self.searchField.frame = NSMakeRect(18, 13, winW - 96.0, 26);
+    self.clearBtn.frame = NSMakeRect(winW - 74.0, 15, 22, 22);
+    self.avatarBtn.frame = NSMakeRect(winW - 46.0, 11, 30, 30);
+    self.dividerView.frame = NSMakeRect(0, 52, winW, 1);
+    if (!self.toastPillView.hidden) {
+        CGFloat tw = self.toastPillView.frame.size.width;
+        self.toastPillView.frame = NSMakeRect(round((winW - tw) / 2.0), 11, tw, 30);
+    }
+}
+
 - (void)resizePanelKeepingTopAnchorToHeight:(CGFloat)targetHeight repositionToMouseScreen:(BOOL)reposition {
-    NSScreen *scr = [self screenUnderMouse];
+    NSScreen *scr = [self activeScreenForReposition:reposition];
     NSRect sFrame = scr ? scr.frame : NSMakeRect(0, 0, 1440, 900);
-    CGFloat winW = 860.0;
+    CGFloat winW = [self resolvedPanelWidthForReposition:reposition];
     CGFloat winH = round(targetHeight);
 
     NSRect cur = self.panel.frame;
@@ -529,7 +567,9 @@ static OBNativeLauncherController *g_launcherCtrl = nil;
         newY = round(topY - winH);
     } else {
         CGFloat topY = cur.origin.y + cur.size.height;
-        newX = cur.origin.x;
+        newX = (fabs(cur.size.width - winW) <= 1.0)
+                   ? cur.origin.x
+                   : round(cur.origin.x + (cur.size.width - winW) / 2.0);
         newY = round(topY - winH);
     }
 
@@ -540,6 +580,8 @@ static OBNativeLauncherController *g_launcherCtrl = nil;
         fabs(cur.size.height - nextFrame.size.height) > 0.5) {
         [self.panel setFrame:nextFrame display:YES];
     }
+
+    [self layoutHeaderSubviewsForWidth:winW];
 
     CGFloat bodyH = fmax(0.0, winH - 53.0);
     self.dividerView.hidden = (winH <= 55.0);
@@ -689,6 +731,9 @@ static OBNativeLauncherController *g_launcherCtrl = nil;
     BOOL dark = [self isDarkActive];
     BOOL isListMode = [self.searchBarMode isEqualToString:@"列表模式"];
     NSArray<NSDictionary *> *items = self.currentItems;
+    NSScreen *scr = [self activeScreenForReposition:reposition];
+    CGFloat panelW = [self resolvedPanelWidthForReposition:reposition];
+    CGFloat expandedH = [self adaptiveExpandedHeightForScreen:scr];
 
     // Header Row ("最近使用" + "展开 (N) / 收起")
     NSTextField *secTitle = [NSTextField labelWithString:@"最近使用"];
@@ -702,24 +747,25 @@ static OBNativeLauncherController *g_launcherCtrl = nil;
     expandBtn.bordered = NO;
     expandBtn.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular];
     expandBtn.contentTintColor = dark ? OBColorRGBA(0x94A3B8, 1.0) : OBColorRGBA(0x64748B, 1.0);
-    expandBtn.frame = NSMakeRect(764, 7, 82, 20);
+    expandBtn.frame = NSMakeRect(panelW - 96.0, 7, 82, 20);
     expandBtn.alignment = NSTextAlignmentRight;
     [self.bodyDocView addSubview:expandBtn];
 
     __weak typeof(self) weakSelf = self;
 
     if (!isListMode) {
-        // 10-Column Compact Icon Grid
+        // 10-Column Adaptive Icon Grid
         CGFloat startX = 14.0;
         CGFloat startY = 32.0;
-        CGFloat cellW = 83.2;
+        CGFloat cellW = (panelW - 28.0) / 10.0;
+        CGFloat cellBoxW = fmin(92.0, floor(cellW - 3.0));
         CGFloat cellH = 78.0;
 
         for (NSInteger i = 0; i < (NSInteger)items.count; i++) {
             NSDictionary *item = items[i];
             NSInteger row = i / 10;
             NSInteger col = i % 10;
-            NSRect cellRect = NSMakeRect(round(startX + col * cellW), round(startY + row * (cellH + 4.0)), 80.0, cellH);
+            NSRect cellRect = NSMakeRect(round(startX + col * cellW), round(startY + row * (cellH + 4.0)), cellBoxW, cellH);
 
             OBClickableItemView *cell = [[OBClickableItemView alloc] initWithFrame:cellRect];
             cell.itemIndex = i;
@@ -736,7 +782,7 @@ static OBNativeLauncherController *g_launcherCtrl = nil;
             };
 
             NSImage *iconImg = OBCreateBadgeIcon(item[@"id"], item[@"icon"], item[@"category"], item[@"action_payload"], 40.0, self.iconCache);
-            NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(20, 7, 40, 40)];
+            NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(round((cellBoxW - 40.0) / 2.0), 7, 40, 40)];
             iv.image = iconImg;
             [cell addSubview:iv];
 
@@ -746,7 +792,7 @@ static OBNativeLauncherController *g_launcherCtrl = nil;
             lbl.textColor = dark ? OBColorRGBA(0xCBD5E1, 1.0) : OBColorRGBA(0x334155, 1.0);
             lbl.alignment = NSTextAlignmentCenter;
             lbl.lineBreakMode = NSLineBreakByTruncatingTail;
-            lbl.frame = NSMakeRect(2, 53, 76, 16);
+            lbl.frame = NSMakeRect(2, 53, cellBoxW - 4.0, 16);
             [cell addSubview:lbl];
 
             [self.bodyDocView addSubview:cell];
@@ -754,19 +800,19 @@ static OBNativeLauncherController *g_launcherCtrl = nil;
 
         NSInteger totalRows = (items.count + 9) / 10;
         CGFloat docH = startY + fmax(1, totalRows) * (cellH + 4.0) + 8.0;
-        self.bodyDocView.frame = NSMakeRect(0, 0, 860, docH);
-        CGFloat targetWinH = self.isRecentExpanded ? 580.0 : 172.0;
+        self.bodyDocView.frame = NSMakeRect(0, 0, panelW, docH);
+        CGFloat targetWinH = self.isRecentExpanded ? expandedH : 172.0;
         [self resizePanelKeepingTopAnchorToHeight:targetWinH repositionToMouseScreen:reposition];
     } else {
         // List Mode
         CGFloat curY = 32.0;
         for (NSInteger i = 0; i < (NSInteger)items.count; i++) {
-            NSView *rowView = [self buildResultRowViewForItem:items[i] index:i yOffset:curY isRecentList:YES];
+            NSView *rowView = [self buildResultRowViewForItem:items[i] index:i yOffset:curY isRecentList:YES panelWidth:panelW];
             [self.bodyDocView addSubview:rowView];
             curY += 46.0;
         }
-        self.bodyDocView.frame = NSMakeRect(0, 0, 860, curY + 10.0);
-        CGFloat targetWinH = self.isRecentExpanded ? 580.0 : 336.0;
+        self.bodyDocView.frame = NSMakeRect(0, 0, panelW, curY + 10.0);
+        CGFloat targetWinH = self.isRecentExpanded ? expandedH : 336.0;
         [self resizePanelKeepingTopAnchorToHeight:targetWinH repositionToMouseScreen:reposition];
     }
     [self.bodyDocView scrollPoint:NSMakePoint(0, 0)];
@@ -780,47 +826,52 @@ static OBNativeLauncherController *g_launcherCtrl = nil;
 - (void)renderSearchResultsWithQuery:(NSString *)query reposition:(BOOL)reposition {
     BOOL dark = [self isDarkActive];
     NSArray<NSDictionary *> *items = self.currentItems;
+    NSScreen *scr = [self activeScreenForReposition:reposition];
+    CGFloat panelW = [self resolvedPanelWidthForReposition:reposition];
+    CGFloat maxSearchH = [self adaptiveExpandedHeightForScreen:scr];
 
     if (items.count == 0) {
         NSTextField *emptyTitle = [NSTextField labelWithString:[NSString stringWithFormat:@"未找到与 “%@” 匹配的应用或工具", query]];
         emptyTitle.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
         emptyTitle.textColor = dark ? OBColorRGBA(0xCBD5E1, 1.0) : OBColorRGBA(0x334155, 1.0);
         emptyTitle.alignment = NSTextAlignmentCenter;
-        emptyTitle.frame = NSMakeRect(40, 40, 780, 20);
+        emptyTitle.frame = NSMakeRect(40, 40, panelW - 80.0, 20);
         [self.bodyDocView addSubview:emptyTitle];
 
         NSTextField *emptySub = [NSTextField labelWithString:[NSString stringWithFormat:@"输入 f %@ 可调用 Spotlight 搜索本地文件", query]];
         emptySub.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular];
         emptySub.textColor = dark ? OBColorRGBA(0x64748B, 1.0) : OBColorRGBA(0x64748B, 1.0);
         emptySub.alignment = NSTextAlignmentCenter;
-        emptySub.frame = NSMakeRect(40, 64, 780, 18);
+        emptySub.frame = NSMakeRect(40, 64, panelW - 80.0, 18);
         [self.bodyDocView addSubview:emptySub];
 
-        self.bodyDocView.frame = NSMakeRect(0, 0, 860, 130);
+        self.bodyDocView.frame = NSMakeRect(0, 0, panelW, 130);
         [self resizePanelKeepingTopAnchorToHeight:184.0 repositionToMouseScreen:reposition];
         return;
     }
 
     CGFloat curY = 8.0;
     for (NSInteger i = 0; i < (NSInteger)items.count; i++) {
-        NSView *rowView = [self buildResultRowViewForItem:items[i] index:i yOffset:curY isRecentList:NO];
+        NSView *rowView = [self buildResultRowViewForItem:items[i] index:i yOffset:curY isRecentList:NO panelWidth:panelW];
         [self.bodyDocView addSubview:rowView];
         curY += 48.0;
     }
     CGFloat docH = curY + 8.0;
-    self.bodyDocView.frame = NSMakeRect(0, 0, 860, docH);
+    self.bodyDocView.frame = NSMakeRect(0, 0, panelW, docH);
 
-    NSInteger visCount = MIN((NSInteger)items.count, 8);
-    CGFloat targetWinH = fmin(580.0, 53.0 + visCount * 48.0 + 16.0);
+    NSInteger maxVisRows = (scr && scr.visibleFrame.size.height >= 1200.0) ? 10 : 8;
+    NSInteger visCount = MIN((NSInteger)items.count, maxVisRows);
+    CGFloat targetWinH = fmin(maxSearchH, 53.0 + visCount * 48.0 + 16.0);
     [self resizePanelKeepingTopAnchorToHeight:targetWinH repositionToMouseScreen:reposition];
     [self scrollSelectedRowToVisible];
 }
 
-- (NSView *)buildResultRowViewForItem:(NSDictionary *)item index:(NSInteger)idx yOffset:(CGFloat)yOffset isRecentList:(BOOL)isRecentList {
+- (NSView *)buildResultRowViewForItem:(NSDictionary *)item index:(NSInteger)idx yOffset:(CGFloat)yOffset isRecentList:(BOOL)isRecentList panelWidth:(CGFloat)panelW {
     BOOL dark = [self isDarkActive];
     __weak typeof(self) weakSelf = self;
+    CGFloat rowW = panelW - 24.0;
 
-    OBClickableItemView *row = [[OBClickableItemView alloc] initWithFrame:NSMakeRect(12, yOffset, 836, 46)];
+    OBClickableItemView *row = [[OBClickableItemView alloc] initWithFrame:NSMakeRect(12, yOffset, rowW, 46)];
     row.itemIndex = idx;
     __weak OBClickableItemView *weakRow = row;
     row.onDrawBlock = ^(NSRect dirtyRect) {
@@ -874,7 +925,7 @@ static OBNativeLauncherController *g_launcherCtrl = nil;
                                 : (dark ? OBColorRGBA(0xF8FAFC, 1.0) : OBColorRGBA(0x0F172A, 1.0));
     titleLbl.lineBreakMode = NSLineBreakByTruncatingTail;
     [titleLbl sizeToFit];
-    CGFloat maxTitleW = 540.0;
+    CGFloat maxTitleW = rowW - 296.0;
     CGFloat titleW = fmin(titleLbl.frame.size.width, maxTitleW);
     titleLbl.frame = NSMakeRect(54, 5, titleW, 18);
     [row addSubview:titleLbl];
@@ -904,7 +955,7 @@ static OBNativeLauncherController *g_launcherCtrl = nil;
     subLbl.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular];
     subLbl.textColor = dark ? OBColorRGBA(0x94A3B8, 1.0) : OBColorRGBA(0x64748B, 1.0);
     subLbl.lineBreakMode = NSLineBreakByTruncatingTail;
-    subLbl.frame = NSMakeRect(54, 25, 630, 15);
+    subLbl.frame = NSMakeRect(54, 25, rowW - 206.0, 15);
     [row addSubview:subLbl];
 
     // Right Live 2FA TOTP Code OR Return Key Hint
@@ -919,7 +970,7 @@ static OBNativeLauncherController *g_launcherCtrl = nil;
         codeLbl.textColor = dark ? OBColorRGBA(0xA5B4FC, 1.0) : OBColorRGBA(0x4338CA, 1.0);
         [codeLbl sizeToFit];
         CGFloat cw = codeLbl.frame.size.width + 16.0;
-        codeLbl.frame = NSMakeRect(824 - cw, 14, cw, 18);
+        codeLbl.frame = NSMakeRect(rowW - 12.0 - cw, 14, cw, 18);
         [row addSubview:codeLbl];
     } else {
         NSString *cat = item[@"category"] ?: @"";
@@ -928,7 +979,7 @@ static OBNativeLauncherController *g_launcherCtrl = nil;
         enterLbl.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightMedium];
         enterLbl.textColor = dark ? OBColorRGBA(0x64748B, 0.9) : OBColorRGBA(0x94A3B8, 0.95);
         enterLbl.alignment = NSTextAlignmentRight;
-        enterLbl.frame = NSMakeRect(710, 15, 112, 16);
+        enterLbl.frame = NSMakeRect(rowW - 126.0, 15, 112, 16);
         [row addSubview:enterLbl];
     }
 
@@ -937,7 +988,8 @@ static OBNativeLauncherController *g_launcherCtrl = nil;
 
 - (void)scrollSelectedRowToVisible {
     if (self.selectedIndex < 0 || self.selectedIndex >= (NSInteger)self.currentItems.count) return;
-    NSRect rowRect = NSMakeRect(0, 8.0 + self.selectedIndex * 48.0, 860, 52.0);
+    CGFloat panelW = fmax(860.0, self.panel.frame.size.width);
+    NSRect rowRect = NSMakeRect(0, 8.0 + self.selectedIndex * 48.0, panelW, 52.0);
     [self.bodyDocView scrollRectToVisible:rowRect];
     for (NSView *v in self.bodyDocView.subviews) {
         [v setNeedsDisplay:YES];
@@ -959,8 +1011,9 @@ static OBNativeLauncherController *g_launcherCtrl = nil;
     if (!msg || msg.length == 0) return;
     self.toastLabel.stringValue = [NSString stringWithFormat:@"✓  %@", msg];
     [self.toastLabel sizeToFit];
-    CGFloat w = fmin(760.0, fmax(200.0, self.toastLabel.frame.size.width + 32.0));
-    self.toastPillView.frame = NSMakeRect(round((860.0 - w) / 2.0), 11, w, 30);
+    CGFloat panelW = fmax(860.0, self.panel.frame.size.width);
+    CGFloat w = fmin(panelW - 100.0, fmax(200.0, self.toastLabel.frame.size.width + 32.0));
+    self.toastPillView.frame = NSMakeRect(round((panelW - w) / 2.0), 11, w, 30);
     self.toastLabel.frame = NSMakeRect(12, 6, w - 24.0, 18);
     self.toastPillView.hidden = NO;
     [self.toastPillView setNeedsDisplay:YES];
