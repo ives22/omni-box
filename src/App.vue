@@ -69,7 +69,8 @@ function syncNativeHiddenCleanFlag() {
   if (!inTauri || store.isStandaloneWindow) return
   const cleanIdle =
     !store.activePluginId && !isRecentGridExpanded.value && !store.searchQuery.trim()
-  invoke('mark_main_hidden_clean_state', { cleanIdle }).catch(() => {})
+  const hasActiveTool = Boolean(store.activePluginId && store.activePluginId !== 'user-center')
+  invoke('mark_main_hidden_clean_state', { cleanIdle, hasActiveTool }).catch(() => {})
 }
 
 // Synchronize native window height while keeping width (860px) and top-left position unchanged
@@ -299,10 +300,16 @@ function triggerEscapeAction() {
 
   if (store.isSuperPanelOpen) {
     store.isSuperPanelOpen = false
+    if (inTauri && !store.activePluginId) {
+      invoke('return_to_native_launcher').catch(() => {})
+    }
     return
   }
   if (store.aiAnswerState) {
     store.aiAnswerState = null
+    if (inTauri && !store.activePluginId) {
+      invoke('return_to_native_launcher').catch(() => {})
+    }
     return
   }
   if (store.activePluginId) {
@@ -426,6 +433,13 @@ onMounted(async () => {
     __omniboxOnWindowHidden?: () => void
     __omniboxOpenSuperPanel?: (payload?: { clipboardText?: string }) => void
     __omniboxOpenPlugin?: (pluginId: string) => void
+    __omniboxEnterWorkbench?: (payload?: {
+      pluginId?: string | null
+      initialPayload?: string | null
+      aiQuickQuestion?: string | null
+      extPluginId?: string | null
+    }) => void
+    __omniboxReleaseIdleWorkbench?: () => void
     __omniboxOnNativeSettingChanged?: (patch: Record<string, unknown>) => void
     __omniboxOnTrayToast?: (msg: string) => void
   }
@@ -474,6 +488,35 @@ onMounted(async () => {
     isRecentGridExpanded.value = false
     store.openPlugin(pluginId)
   }
+  winObj.__omniboxEnterWorkbench = (payload) => {
+    store.isSuperPanelOpen = false
+    store.aiAnswerState = null
+    store.toastMessage = null
+    isRecentGridExpanded.value = false
+    store.isWindowMaximized = false
+    if (payload?.initialPayload) {
+      store.pluginInitialPayload = payload.initialPayload
+    }
+    if (payload?.extPluginId) {
+      const found = store.externalPlugins.find((p) => p.id === payload.extPluginId)
+      if (found) {
+        store.activeExternalPlugin = found
+        store.openPlugin('utools-runner')
+        return
+      }
+    }
+    if (payload?.aiQuickQuestion) {
+      store.activePluginId = null
+      store.triggerAiQuickAsk(payload.aiQuickQuestion)
+      return
+    }
+    if (payload?.pluginId) {
+      store.openPlugin(payload.pluginId)
+    }
+  }
+  winObj.__omniboxReleaseIdleWorkbench = () => {
+    resetLauncherToCleanState()
+  }
   winObj.__omniboxOnNativeSettingChanged = (patch) => {
     store.userSettings = {
       ...store.userSettings,
@@ -491,6 +534,9 @@ onMounted(async () => {
     if (reopenPlugin) {
       localStorage.removeItem('omnibox:reopen_plugin_after_relaunch')
       store.openPlugin(reopenPlugin)
+      if (inTauri) {
+        invoke('summon_workbench_for_plugin', { pluginId: reopenPlugin }).catch(() => {})
+      }
       setTimeout(() => {
         store.showToast('OmniBox 已重启完成，现在可以直接点击「扫码添加」了')
       }, 280)
@@ -498,29 +544,12 @@ onMounted(async () => {
   } catch {
     // ignore
   }
-  if (!store.isStandaloneWindow && !store.activePluginId) {
+  if (!inTauri && !store.isStandaloneWindow && !store.activePluginId) {
     syncCompactLauncherHeight(true)
   }
   window.addEventListener('keydown', handleGlobalKeydown, true)
   window.addEventListener('compositionstart', handleGlobalCompositionStart, true)
   window.addEventListener('compositionend', handleGlobalCompositionEnd, true)
-
-  // Silently prewarm lazy-loaded workbench chunks after initial paint so opening any plugin is 0ms!
-  setTimeout(() => {
-    Promise.allSettled([
-      loadAiStudio(),
-      loadUserCenter(),
-      loadAuthenticator(),
-      loadPortStudio(),
-      loadIpStudio(),
-      loadJsonStudio(),
-      loadCalcPad(),
-      loadDiffViewer(),
-      loadPasswordVault(),
-      loadUnitConverter(),
-      loadUtoolsHub()
-    ])
-  }, 500)
 })
 
 onUnmounted(() => {
@@ -623,7 +652,14 @@ onUnmounted(() => {
               <button
                 type="button"
                 class="text-xs text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 px-2 py-1 rounded cursor-pointer"
-                @click="store.isSuperPanelOpen = false"
+                @click="
+                  () => {
+                    store.isSuperPanelOpen = false
+                    if (inTauri && !store.activePluginId) {
+                      invoke('return_to_native_launcher').catch(() => {})
+                    }
+                  }
+                "
               >
                 关闭 (Esc)
               </button>
@@ -646,8 +682,13 @@ onUnmounted(() => {
                   class="text-indigo-400 hover:underline cursor-pointer"
                   @click="
                     () => {
-                      store.searchQuery = store.superPanelClipboard
+                      const clip = store.superPanelClipboard
                       store.isSuperPanelOpen = false
+                      if (inTauri) {
+                        invoke('return_to_native_launcher', { initialQuery: clip }).catch(() => {})
+                      } else {
+                        store.searchQuery = clip
+                      }
                     }
                   "
                 >
@@ -867,7 +908,14 @@ onUnmounted(() => {
                 <button
                   type="button"
                   class="text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
-                  @click="store.aiAnswerState = null"
+                  @click="
+                    () => {
+                      store.aiAnswerState = null
+                      if (inTauri && !store.activePluginId) {
+                        invoke('return_to_native_launcher').catch(() => {})
+                      }
+                    }
+                  "
                 >
                   返回搜索 (Esc)
                 </button>

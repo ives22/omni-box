@@ -159,7 +159,7 @@ function handleTrafficClose() {
     store.closeCurrentWindow()
     return
   }
-  store.closePlugin()
+  store.closePlugin(false)
   store.isDetachedWindow = false
   store.isWindowMaximized = false
   store.hideAppWindow()

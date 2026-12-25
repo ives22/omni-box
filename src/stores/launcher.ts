@@ -1,6 +1,5 @@
 import { defineStore } from 'pinia'
 import { ref, computed, watch } from 'vue'
-import { evaluate } from 'mathjs'
 import {
   SearchResultItem,
   SystemAppItem,
@@ -441,29 +440,35 @@ export const useLauncherStore = defineStore('launcher', () => {
     totpLiveMap.value = map
   }
 
-  function tryEvalQuickMath(q: string): SearchResultItem | null {
+  async function tryEvalQuickMath(q: string): Promise<SearchResultItem | null> {
     const trimmed = q.trim()
     if (!trimmed || trimmed.length < 2) return null
-    if (!/[0-9]/.test(trimmed) || !/[+\-*/^%()=]|(\bto\b|\bin\b|\bsin\b|\bcos\b|\bsqrt\b|\blog\b)/i.test(trimmed)) {
+    if (!/[0-9]/.test(trimmed) || !/[+\-*/^%()=xXbB]|(\bsin\b|\bcos\b|\btan\b|\bsqrt\b|\blog\b|\bln\b)/i.test(trimmed)) {
       return null
     }
     try {
-      const res = evaluate(trimmed)
-      if (res !== undefined && res !== null && typeof res !== 'function') {
-        const formatted = typeof res === 'object' ? res.toString() : String(res)
-        if (formatted && formatted !== 'undefined' && formatted !== 'NaN' && formatted !== trimmed) {
-          return {
-            id: 'quick:math',
-            title: `= ${formatted}`,
-            subtitle: `算式实时求值：${trimmed} （按 Enter 复制结果，按 Tab 送入计算稿纸）`,
-            category: 'calc',
-            icon: 'Calculator',
-            keywords: [],
-            action_payload: formatted,
-            score: 9999,
-            match_type: '实时计算',
-            badge: '算式直达'
-          }
+      let formatted: string | null = null
+      if (isTauriEnv()) {
+        formatted = await invoke<string | null>('eval_quick_math', { expr: trimmed })
+      } else {
+        const { evaluate } = await import('mathjs')
+        const res = evaluate(trimmed)
+        if (res !== undefined && res !== null && typeof res !== 'function') {
+          formatted = typeof res === 'object' ? res.toString() : String(res)
+        }
+      }
+      if (formatted && formatted !== 'undefined' && formatted !== 'NaN' && formatted !== trimmed) {
+        return {
+          id: 'quick:math',
+          title: `= ${formatted}`,
+          subtitle: `算式实时求值：${trimmed} （按 Enter 复制结果，按 Tab 送入计算稿纸）`,
+          category: 'calc',
+          icon: 'Calculator',
+          keywords: [],
+          action_payload: formatted,
+          score: 9999,
+          match_type: '实时计算',
+          badge: '算式直达'
         }
       }
     } catch {
@@ -788,7 +793,7 @@ export const useLauncherStore = defineStore('launcher', () => {
     const quickJson = tryDetectQuickJson(q)
     if (quickJson) finalResults.push(quickJson)
 
-    const quickMath = tryEvalQuickMath(q)
+    const quickMath = await tryEvalQuickMath(q)
     if (quickMath) finalResults.push(quickMath)
 
     // Built-in instant geek commands: `uuid` / `guid` & `now`
@@ -1046,7 +1051,7 @@ export const useLauncherStore = defineStore('launcher', () => {
     subInputPlaceholder.value = metaMap[pluginId] || '在插件内检索...'
   }
 
-  function closePlugin() {
+  function closePlugin(returnToSearch = true) {
     if (isStandaloneWindow.value) {
       closeCurrentWindow()
       return
@@ -1056,7 +1061,13 @@ export const useLauncherStore = defineStore('launcher', () => {
     isWindowMaximized.value = false
     isDetachedWindow.value = false
     subInputQuery.value = ''
-    runSearch()
+    if (isTauriEnv()) {
+      if (returnToSearch) {
+        invoke('return_to_native_launcher').catch(() => {})
+      }
+    } else {
+      runSearch()
+    }
   }
 
   function closeCurrentWindow() {

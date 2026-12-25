@@ -1,5 +1,21 @@
 import { invoke } from '@tauri-apps/api/core'
-import { pinyin } from 'pinyin-pro'
+
+type PinyinFn = (
+  zh: string,
+  options?: { pattern?: string; toneType?: 'none'; type?: 'array' }
+) => string[]
+let lazyPinyinFn: PinyinFn | null = null
+
+async function ensurePinyinLoaded(): Promise<PinyinFn | null> {
+  if (lazyPinyinFn) return lazyPinyinFn
+  try {
+    const mod = await import('pinyin-pro')
+    lazyPinyinFn = mod.pinyin as unknown as PinyinFn
+    return lazyPinyinFn
+  } catch {
+    return null
+  }
+}
 
 export interface SearchResultItem {
   id: string
@@ -618,13 +634,11 @@ function getPinyinIndex(text: string): { full: string; initials: string } {
   const cached = pinyinCache.get(text)
   if (cached) return cached
   const zhOnly = text.replace(/[^\u4e00-\u9fa5]/g, '')
-  if (!zhOnly) {
-    const empty = { full: '', initials: '' }
-    pinyinCache.set(text, empty)
-    return empty
+  if (!zhOnly || !lazyPinyinFn) {
+    return { full: '', initials: '' }
   }
-  const full = pinyin(zhOnly, { toneType: 'none', type: 'array' }).join('').toLowerCase()
-  const initials = pinyin(zhOnly, { pattern: 'first', toneType: 'none', type: 'array' })
+  const full = lazyPinyinFn(zhOnly, { toneType: 'none', type: 'array' }).join('').toLowerCase()
+  const initials = lazyPinyinFn(zhOnly, { pattern: 'first', toneType: 'none', type: 'array' })
     .join('')
     .toLowerCase()
   const entry = { full, initials }
@@ -967,6 +981,9 @@ export async function queryLauncherItems(
   showAppRecommendation = true
 ): Promise<SearchResultItem[]> {
   const q = query.trim().toLowerCase()
+  if (q && !lazyPinyinFn) {
+    await ensurePinyinLoaded()
+  }
   const frecency = getFrecencyMap()
   const allItems = [
     ...CORE_PLUGIN_ITEMS,

@@ -2,11 +2,14 @@
 
 mod engine {
     pub mod matcher;
+    pub mod quick_eval;
 }
 mod storage {
     pub mod crypto;
     pub mod db;
 }
+#[cfg(target_os = "macos")]
+mod native_bridge;
 
 use engine::matcher::{
     scan_system_applications, search_items, search_spotlight_files, SearchResultItem,
@@ -68,8 +71,15 @@ fn pre_maximized_frames_map() -> &'static Mutex<std::collections::HashMap<String
 static LAST_WINDOW_HIDDEN_AT_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_CLIPBOARD_CHANGE_COUNT: AtomicI64 = AtomicI64::new(-1);
 static LAST_CLIPBOARD_COPY_AT_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static WORKBENCH_HAS_ACTIVE_TOOL: AtomicBool = AtomicBool::new(false);
+static GLOBAL_APP_HANDLE: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 
-fn now_unix_ms() -> u64 {
+pub(crate) fn global_app_handle() -> Option<&'static AppHandle> {
+    GLOBAL_APP_HANDLE.get()
+}
+
+pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -103,10 +113,6 @@ struct CGRect {
 #[cfg(target_os = "macos")]
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
-    fn CGEventSourceFlagsState(state_id: u32) -> u64;
-    fn CGEventSourceKeyState(state_id: u32, key: u16) -> bool;
-    fn CGEventSourceButtonState(state_id: u32, button: u32) -> bool;
-    fn CGEventSourceCounterForEventType(state_id: u32, event_type: u32) -> u32;
     fn CGEventCreate(source: *const std::ffi::c_void) -> *mut std::ffi::c_void;
     fn CGEventGetLocation(event: *const std::ffi::c_void) -> CGPoint;
     fn CFRelease(cf: *const std::ffi::c_void);
@@ -249,29 +255,6 @@ fn ensure_macos_accessory_policy() {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn is_macos_app_active() -> bool {
-    use std::ffi::c_void;
-    unsafe {
-        let send_id: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-            std::mem::transmute(objc_msgSend as *const ());
-        let send_bool: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8 =
-            std::mem::transmute(objc_msgSend as *const ());
-
-        let app_cls = objc_getClass(b"NSApplication\0".as_ptr() as _);
-        if app_cls.is_null() {
-            return false;
-        }
-        let sel_shared = sel_registerName(b"sharedApplication\0".as_ptr() as _);
-        let ns_app = send_id(app_cls, sel_shared);
-        if ns_app.is_null() {
-            return false;
-        }
-        let sel_active = sel_registerName(b"isActive\0".as_ptr() as _);
-        send_bool(ns_app, sel_active) != 0
-    }
-}
-
 /// Inject the custom HyperCube application icon into NSApplication at runtime
 /// so macOS Dock, Cmd+Tab App Switcher and Activity Monitor always display our logo even in `tauri dev` mode.
 #[cfg(target_os = "macos")]
@@ -400,7 +383,7 @@ fn raise_standalone_nswindow_to_front(ns_win: *mut std::ffi::c_void) {
 }
 
 /// Raise all active detached windows to the front when user switches back via Command+Tab or Dock click
-fn bring_all_detached_windows_to_front(app_handle: &AppHandle, unminimize_all: bool) -> bool {
+pub(crate) fn bring_all_detached_windows_to_front(app_handle: &AppHandle, unminimize_all: bool) -> bool {
     let mut found = false;
     for (label, win) in app_handle.webview_windows() {
         if label.starts_with("detached_") {
@@ -1003,14 +986,206 @@ fn reveal_main_window_cleanly(app_handle: &AppHandle) {
 }
 
 #[tauri::command]
-fn mark_main_hidden_clean_state(clean_idle: bool) {
+fn mark_main_hidden_clean_state(clean_idle: bool, has_active_tool: Option<bool>) {
     #[cfg(target_os = "macos")]
     {
         MAIN_HIDDEN_CLEAN_IDLE.store(clean_idle, Ordering::Relaxed);
+        if let Some(active_tool) = has_active_tool {
+            WORKBENCH_HAS_ACTIVE_TOOL.store(active_tool, Ordering::Relaxed);
+        } else if clean_idle {
+            WORKBENCH_HAS_ACTIVE_TOOL.store(false, Ordering::Relaxed);
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = clean_idle;
+        let _ = (clean_idle, has_active_tool);
+    }
+}
+
+#[tauri::command]
+fn eval_quick_math(expr: String) -> Option<String> {
+    engine::quick_eval::try_eval_quick_math(&expr)
+}
+
+#[tauri::command]
+fn return_to_native_launcher(initial_query: Option<String>, app_handle: AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        WORKBENCH_HAS_ACTIVE_TOOL.store(false, Ordering::Relaxed);
+        MAIN_HIDDEN_CLEAN_IDLE.store(true, Ordering::Relaxed);
+        if let Ok(mut map) = pre_maximized_frames_map().lock() {
+            map.remove("main");
+        }
+        if let Some(win) = app_handle.get_webview_window("main") {
+            if let Ok(ns_win) = win.ns_window() {
+                hide_nswindow_native(ns_win);
+            }
+            let _ = win.hide();
+        }
+        native_bridge::show_native_launcher_panel(
+            initial_query.as_deref(),
+            initial_query.is_some(),
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (initial_query, app_handle);
+    }
+}
+
+#[tauri::command]
+fn summon_workbench_for_plugin(plugin_id: String, app_handle: AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        open_workbench_entry(&app_handle, Some(&plugin_id), None, None, None);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (plugin_id, app_handle);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn open_workbench_entry(
+    app_handle: &AppHandle,
+    plugin_id: Option<&str>,
+    initial_payload: Option<&str>,
+    ai_quick_question: Option<&str>,
+    ext_plugin_id: Option<&str>,
+) {
+    let mut anchor_x: f64 = 0.0;
+    let mut anchor_top_y: f64 = 0.0;
+    let mut has_anchor = false;
+    unsafe {
+        native_bridge::omnibox_macos_get_native_launcher_top_left(
+            &mut anchor_x,
+            &mut anchor_top_y,
+            &mut has_anchor,
+        );
+    }
+    native_bridge::hide_native_launcher_panel();
+
+    let is_tool = plugin_id.map(|p| p != "user-center").unwrap_or(false);
+    WORKBENCH_HAS_ACTIVE_TOOL.store(is_tool, Ordering::Relaxed);
+    MAIN_HIDDEN_CLEAN_IDLE.store(false, Ordering::Relaxed);
+
+    if let Some(win) = app_handle.get_webview_window("main") {
+        let _ = win.unminimize();
+        restore_main_window_alpha_and_seq(&win);
+
+        let target_h = if ai_quick_question.is_some() && plugin_id.is_none() {
+            370.0
+        } else {
+            580.0
+        };
+
+        if let Ok(ns_win) = win.ns_window() {
+            if !ns_win.is_null() {
+                configure_nswindow_overlay_props(ns_win);
+                if has_anchor {
+                    unsafe {
+                        use std::ffi::c_void;
+                        let send_set_frame: unsafe extern "C" fn(
+                            *mut c_void,
+                            *mut c_void,
+                            CGRect,
+                            i8,
+                        ) = std::mem::transmute(objc_msgSend as *const ());
+                        let sel_set_frame = sel_registerName(b"setFrame:display:\0".as_ptr() as _);
+                        let new_frame = CGRect {
+                            origin: CGPoint {
+                                x: anchor_x.round(),
+                                y: (anchor_top_y - target_h).round(),
+                            },
+                            size: CGSize {
+                                width: 860.0,
+                                height: target_h,
+                            },
+                        };
+                        send_set_frame(ns_win, sel_set_frame, new_frame, 1);
+                    }
+                } else {
+                    place_nswindow_on_active_mouse_screen(ns_win, false);
+                }
+            }
+        }
+
+        summon_macos_overlay_on_current_space_and_screen(&win);
+        let payload = serde_json::json!({
+            "pluginId": plugin_id,
+            "initialPayload": initial_payload,
+            "aiQuickQuestion": ai_quick_question,
+            "extPluginId": ext_plugin_id,
+        });
+        let _ = win.eval(&format!(
+            "window.__omniboxEnterWorkbench && window.__omniboxEnterWorkbench({})",
+            payload
+        ));
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn open_super_panel_in_workbench(app_handle: &AppHandle) {
+    if IS_SCREEN_CAPTURING.load(Ordering::Relaxed) {
+        return;
+    }
+    native_bridge::hide_native_launcher_panel();
+    WORKBENCH_HAS_ACTIVE_TOOL.store(false, Ordering::Relaxed);
+
+    if let Some(win) = app_handle.get_webview_window("main") {
+        let clip = read_macos_clipboard_text();
+        let payload = serde_json::json!({ "clipboardText": clip });
+        let _ = win.unminimize();
+        restore_main_window_alpha_and_seq(&win);
+        summon_macos_overlay_on_current_space_and_screen(&win);
+        let _ = win.eval(&format!(
+            "window.__omniboxOpenSuperPanel && window.__omniboxOpenSuperPanel({})",
+            payload
+        ));
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn handle_global_mouse_down_for_workbench(
+    app_handle: &AppHandle,
+    cg_x: f64,
+    cg_y: f64,
+) {
+    if IS_SCREEN_CAPTURING.load(Ordering::Relaxed)
+        || MAIN_IS_STEALTH_HIDING.load(Ordering::Relaxed)
+        || !HIDE_ON_BLUR_ENABLED.load(Ordering::Relaxed)
+        || IS_PINNED_ON_TOP.load(Ordering::Relaxed)
+        || IS_DETACHED_WINDOW.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    if let Some(win) = app_handle.get_webview_window("main") {
+        if win.is_visible().unwrap_or(false) {
+            if let Ok(ns_win) = win.ns_window() {
+                if !ns_win.is_null() {
+                    unsafe {
+                        use std::ffi::c_void;
+                        let main_h = CGDisplayBounds(CGMainDisplayID()).size.height;
+                        let cocoa_x = cg_x;
+                        let cocoa_y = main_h - cg_y;
+
+                        let send_rect: unsafe extern "C" fn(*mut c_void, *mut c_void) -> CGRect =
+                            std::mem::transmute(objc_msgSend as *const ());
+                        let sel_frame = sel_registerName(b"frame\0".as_ptr() as _);
+                        let frame = send_rect(ns_win, sel_frame);
+
+                        let inside = cocoa_x >= frame.origin.x
+                            && cocoa_x <= frame.origin.x + frame.size.width
+                            && cocoa_y >= frame.origin.y
+                            && cocoa_y <= frame.origin.y + frame.size.height;
+                        let mouse_pt = CGPoint { x: cg_x, y: cg_y };
+                        if !inside && !is_point_inside_ime_or_auxiliary_popup(mouse_pt) {
+                            stealth_hide_main_window(app_handle);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1095,7 +1270,7 @@ fn read_macos_clipboard_text() -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn write_macos_clipboard_text(text: &str) {
+pub(crate) fn write_macos_clipboard_text(text: &str) {
     use std::io::Write;
     if let Ok(mut child) = Command::new("pbcopy")
         .stdin(std::process::Stdio::piped())
@@ -1161,7 +1336,7 @@ fn apply_macos_launch_at_login(enabled: bool) -> Result<(), String> {
 
 /// Convert key token (e.g. "Space", "K", "F", "1") into macOS CGKeyCode (`kVK_*`)
 #[cfg(target_os = "macos")]
-fn hotkey_token_to_keycode(token: &str) -> Option<u16> {
+pub(crate) fn hotkey_token_to_keycode(token: &str) -> Option<u16> {
     match token.trim().to_uppercase().as_str() {
         "SPACE" => Some(49),
         "A" => Some(0),
@@ -1511,6 +1686,71 @@ fn build_core_items(sys_apps: &[SearchableItem]) -> Vec<SearchableItem> {
             .map(String::from)
             .collect(),
             "user-center",
+        ),
+        SearchableItem::new(
+            "cmd:copy-local-ip",
+            "查询并复制本机局域网 IP (Local IP)",
+            "立即探测当前 Wi-Fi / 以太网物理网卡出口 IPv4 地址并复制到剪贴板",
+            "command",
+            "Globe",
+            None,
+            vec!["ip", "localip", "局域网", "本机ip", "内网ip"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            "sys:copy-local-ip",
+        ),
+        SearchableItem::new(
+            "cmd:toggle-dark-mode",
+            "切换 macOS 系统深浅色模式 (Dark Mode)",
+            "一键反转 macOS 全局外观明暗主题",
+            "command",
+            "Sparkles",
+            None,
+            vec!["dark", "light", "theme", "深色模式", "暗黑模式", "主题"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            "sys:toggle-dark-mode",
+        ),
+        SearchableItem::new(
+            "cmd:show-hidden-files",
+            "切换访达显示隐藏文件 (Finder Hidden Files)",
+            "控制 Finder 是否展示以 . 开头的隐藏目录与配置文件",
+            "command",
+            "FolderGit2",
+            None,
+            vec!["hidden", "finder", "隐藏文件", "访达"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            "sys:show-hidden-files",
+        ),
+        SearchableItem::new(
+            "cmd:empty-trash",
+            "一键清空废纸篓 (Empty Trash)",
+            "调用 Finder 安全清空本机废纸篓释放磁盘空间",
+            "command",
+            "Trash2",
+            None,
+            vec!["trash", "clean", "废纸篓", "清空垃圾桶"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            "sys:empty-trash",
+        ),
+        SearchableItem::new(
+            "cmd:lock-screen",
+            "立即锁定屏幕 / 休眠显示器 (Lock Screen)",
+            "离开工位时快速触发屏幕锁定保护隐私",
+            "command",
+            "ShieldCheck",
+            None,
+            vec!["lock", "sleep", "锁屏", "锁定屏幕", "休眠"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            "sys:lock-screen",
         ),
     ];
 
@@ -1942,6 +2182,15 @@ fn configure_standalone_nswindow(ns_win: *mut std::ffi::c_void, width: f64, heig
     }
 }
 
+pub(crate) async fn spawn_detached_plugin_window_internal(
+    plugin_id: String,
+    ext_id: Option<String>,
+    title: String,
+    app_handle: AppHandle,
+) -> Result<String, String> {
+    spawn_detached_plugin_window(plugin_id, ext_id, title, app_handle).await
+}
+
 #[tauri::command]
 async fn spawn_detached_plugin_window(
     plugin_id: String,
@@ -1949,6 +2198,11 @@ async fn spawn_detached_plugin_window(
     title: String,
     app_handle: AppHandle,
 ) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        native_bridge::hide_native_launcher_panel();
+        WORKBENCH_HAS_ACTIVE_TOOL.store(false, Ordering::Relaxed);
+    }
     let safe_id: String = plugin_id
         .chars()
         .map(|c| {
@@ -2077,6 +2331,10 @@ fn update_global_hotkey(hotkey: String, state: State<'_, AppState>) -> Result<()
     if let Ok(mut hk) = state.global_hotkey.lock() {
         *hk = hotkey.clone();
     }
+    #[cfg(target_os = "macos")]
+    {
+        native_bridge::register_global_hotkey_macos(&hotkey);
+    }
     if let Ok(guard) = state.tray_handles.lock() {
         if let Some(handles) = guard.as_ref() {
             let _ = handles.toggle_main_item.set_text(format!(
@@ -2180,6 +2438,7 @@ fn sync_native_preferences(
                 set_nswindow_alpha(ns_win, window_opacity);
             }
         }
+        native_bridge::sync_native_launcher_settings(window.app_handle());
     }
     Ok(())
 }
@@ -2225,385 +2484,97 @@ fn build_window_shown_eval_script() -> String {
     )
 }
 
-fn toggle_launcher_window(app_handle: &AppHandle) {
-    if let Some(win) = app_handle.get_webview_window("main") {
-        let raw_visible = win.is_visible().unwrap_or(false);
-        #[cfg(target_os = "macos")]
-        let visible = raw_visible && !MAIN_IS_STEALTH_HIDING.load(Ordering::Relaxed);
-        #[cfg(not(target_os = "macos"))]
-        let visible = raw_visible;
-
-        let focused = win.is_focused().unwrap_or(false);
-
-        #[cfg(target_os = "macos")]
-        let on_active_space = win
-            .ns_window()
-            .ok()
-            .map(|ns_win| {
-                if ns_win.is_null() {
-                    true
-                } else {
-                    unsafe {
-                        use std::ffi::c_void;
-                        let send_bool: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8 =
-                            std::mem::transmute(objc_msgSend as *const ());
-                        let sel_on_space = sel_registerName(b"isOnActiveSpace\0".as_ptr() as _);
-                        send_bool(ns_win, sel_on_space) != 0
-                    }
-                }
-            })
-            .unwrap_or(true);
-        #[cfg(not(target_os = "macos"))]
-        let on_active_space = true;
-
-        #[cfg(target_os = "macos")]
-        let on_same_display = {
-            let (cur_display_id, _, _) = get_mouse_display_bounds();
-            let last_display_id = LAST_ACTIVE_DISPLAY_ID.load(Ordering::Relaxed);
-            last_display_id == 0 || cur_display_id == last_display_id
-        };
-        #[cfg(not(target_os = "macos"))]
-        let on_same_display = true;
-
-        if visible && focused && on_active_space && on_same_display {
-            stealth_hide_main_window(app_handle);
-        } else {
-            reveal_main_window_cleanly(app_handle);
+pub(crate) fn toggle_launcher_window(app_handle: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        // 1. If the Native AppKit Launcher Panel is currently visible & focused, hide it immediately!
+        if unsafe { native_bridge::omnibox_macos_is_native_launcher_key() } {
+            native_bridge::hide_native_launcher_panel();
+            return;
         }
-    }
-}
 
-#[cfg(target_os = "macos")]
-fn check_custom_hotkey_pressed(
-    configured: &str,
-    cmd_down: bool,
-    opt_down: bool,
-    ctrl_down: bool,
-    shift_down: bool,
-) -> (bool, Option<u16>) {
-    if configured == "Double Command" || configured.contains("⌘⌘") {
-        return (false, None);
-    }
-    let parts: Vec<&str> = configured.split('+').map(|s| s.trim()).collect();
-    if parts.is_empty() {
-        return (false, None);
-    }
-
-    let mut need_cmd = false;
-    let mut need_opt = false;
-    let mut need_ctrl = false;
-    let mut need_shift = false;
-    let mut key_code: Option<u16> = None;
-
-    for p in parts {
-        match p.to_uppercase().as_str() {
-            "COMMAND" | "CMD" | "META" | "⌘" => need_cmd = true,
-            "OPTION" | "ALT" | "OPT" | "⌥" => need_opt = true,
-            "CTRL" | "CONTROL" | "⌃" => need_ctrl = true,
-            "SHIFT" | "⇧" => need_shift = true,
-            other => {
-                key_code = hotkey_token_to_keycode(other);
-            }
-        }
-    }
-
-    if let Some(kc) = key_code {
-        let mods_match = cmd_down == need_cmd
-            && opt_down == need_opt
-            && ctrl_down == need_ctrl
-            && shift_down == need_shift;
-        let pressed = unsafe { CGEventSourceKeyState(0, kc) };
-        (mods_match && pressed, Some(kc))
-    } else {
-        (false, None)
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn spawn_macos_global_hotkey_listener(app_handle: AppHandle, hotkey_ref: Arc<Mutex<String>>) {
-    std::thread::spawn(move || {
-        const FLAG_CMD: u64 = 0x0010_0000;
-        const FLAG_OPT: u64 = 0x0008_0000;
-        const FLAG_CTRL: u64 = 0x0004_0000;
-        const FLAG_SHIFT: u64 = 0x0002_0000;
-        const KEY_SPACE: u16 = 49;
-        const KEY_ESCAPE: u16 = 53;
-        const EVENT_KEY_DOWN: u32 = 10;
-
-        let mut prev_cmd_down = false;
-        let mut cmd_press_start = Instant::now();
-        let mut cmd_start_key_counter: u32 = 0;
-        let mut cmd_tainted = false;
-        let mut last_clean_cmd_release: Option<Instant> = None;
-        let mut prev_custom_key_down = false;
-        let mut prev_opt_space_down = false;
-        let mut prev_esc_down = false;
-        let mut prev_mouse_down = false;
-        let mut prev_app_active = is_macos_app_active();
-        let mut last_trigger_at = Instant::now() - Duration::from_secs(2);
-        let mut tick_counter: u64 = 0;
-
-        // Super Panel Mouse Hold State
-        let mut prev_sp_btn_down = false;
-        let mut sp_press_start = Instant::now();
-        let mut sp_start_pt = CGPoint { x: 0.0, y: 0.0 };
-        let mut sp_triggered_for_hold = false;
-
-        // Initialize pasteboard changeCount baseline
-        check_macos_pasteboard_change();
-
-        loop {
-            std::thread::sleep(Duration::from_millis(6));
-            tick_counter = tick_counter.wrapping_add(1);
-
-            if tick_counter % 20 == 0 {
-                check_macos_pasteboard_change();
-            }
-
-            // Detect Command+Tab or Dock activation (`[NSApp isActive]` transitioning false -> true)
-            // and automatically raise all standalone detached windows above Chrome / background apps!
-            if tick_counter % 6 == 0 {
-                let cur_app_active = is_macos_app_active();
-                if !prev_app_active
-                    && cur_app_active
-                    && DETACHED_WINDOW_COUNT.load(Ordering::Relaxed) > 0
-                {
-                    let handle_for_activate = app_handle.clone();
-                    let _ = app_handle.run_on_main_thread(move || {
-                        let main_visible = handle_for_activate
-                            .get_webview_window("main")
-                            .and_then(|w| w.is_visible().ok())
-                            .unwrap_or(false);
-                        if !main_visible {
-                            let _ = bring_all_detached_windows_to_front(&handle_for_activate, false);
-                        }
-                    });
-                }
-                prev_app_active = cur_app_active;
-            }
-
-            unsafe {
-                let flags = CGEventSourceFlagsState(0);
-                let space_down = CGEventSourceKeyState(0, KEY_SPACE);
-                let esc_down = CGEventSourceKeyState(0, KEY_ESCAPE);
-                let left_btn = CGEventSourceButtonState(0, 0);
-                let right_btn = CGEventSourceButtonState(0, 1);
-                let mid_btn = CGEventSourceButtonState(0, 2);
-                let mouse_down = left_btn || right_btn;
-                let key_counter = CGEventSourceCounterForEventType(0, EVENT_KEY_DOWN);
-
-                let cmd_down = (flags & FLAG_CMD) != 0;
-                let opt_down = (flags & FLAG_OPT) != 0;
-                let ctrl_down = (flags & FLAG_CTRL) != 0;
-                let shift_down = (flags & FLAG_SHIFT) != 0;
-                let is_capturing = IS_SCREEN_CAPTURING.load(Ordering::Relaxed);
-                let is_stealth_hiding = MAIN_IS_STEALTH_HIDING.load(Ordering::Relaxed);
-
-                // 0a. Click outside window bounds -> automatically close/hide OmniBox
-                //     (Only when HIDE_ON_BLUR_ENABLED is true AND not pinned on top AND not detached AND not in interactive screen capture)
-                if !is_capturing
-                    && !is_stealth_hiding
-                    && mouse_down
-                    && !prev_mouse_down
-                    && HIDE_ON_BLUR_ENABLED.load(Ordering::Relaxed)
-                    && !IS_PINNED_ON_TOP.load(Ordering::Relaxed)
-                    && !IS_DETACHED_WINDOW.load(Ordering::Relaxed)
-                {
-                    let handle_clone = app_handle.clone();
-                    let _ = app_handle.run_on_main_thread(move || {
-                        if MAIN_IS_STEALTH_HIDING.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        if let Some(win) = handle_clone.get_webview_window("main") {
-                            if win.is_visible().unwrap_or(false) {
-                                if let Ok(ns_win) = win.ns_window() {
-                                    if !ns_win.is_null() {
-                                        use std::ffi::c_void;
-                                        let main_h =
-                                            CGDisplayBounds(CGMainDisplayID()).size.height;
-                                        let ev = CGEventCreate(std::ptr::null());
-                                        if !ev.is_null() {
-                                            let mouse_pt = CGEventGetLocation(ev);
-                                            CFRelease(ev);
-                                            let cocoa_x = mouse_pt.x;
-                                            let cocoa_y = main_h - mouse_pt.y;
-
-                                            let send_rect: unsafe extern "C" fn(
-                                                *mut c_void,
-                                                *mut c_void,
-                                            ) -> CGRect =
-                                                std::mem::transmute(objc_msgSend as *const ());
-                                            let sel_frame =
-                                                sel_registerName(b"frame\0".as_ptr() as _);
-                                            let frame = send_rect(ns_win, sel_frame);
-
-                                            let inside = cocoa_x >= frame.origin.x
-                                                && cocoa_x <= frame.origin.x + frame.size.width
-                                                && cocoa_y >= frame.origin.y
-                                                && cocoa_y <= frame.origin.y + frame.size.height;
-                                            if !inside
-                                                && !is_point_inside_ime_or_auxiliary_popup(mouse_pt)
-                                            {
-                                                stealth_hide_main_window(&handle_clone);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    });
-                }
-                prev_mouse_down = mouse_down;
-
-                // 0b. Super Panel Mouse Hold Detection (Long-press Right Click / Middle Click / Ctrl+Right Click)
-                if !is_capturing && SUPER_PANEL_ENABLED.load(Ordering::Relaxed) {
-                    let trigger_mode = SUPER_PANEL_TRIGGER_MODE.load(Ordering::Relaxed);
-                    let sp_btn_down = match trigger_mode {
-                        1 => mid_btn,
-                        2 => right_btn && ctrl_down,
-                        _ => right_btn && !ctrl_down && !cmd_down && !opt_down,
-                    };
-
-                    if sp_btn_down && !prev_sp_btn_down {
-                        sp_press_start = Instant::now();
-                        sp_triggered_for_hold = false;
-                        let ev = CGEventCreate(std::ptr::null());
-                        if !ev.is_null() {
-                            sp_start_pt = CGEventGetLocation(ev);
-                            CFRelease(ev);
-                        }
-                    } else if sp_btn_down && !sp_triggered_for_hold {
-                        let hold_target_ms = SUPER_PANEL_HOLD_MS.load(Ordering::Relaxed) as u128;
-                        if sp_press_start.elapsed().as_millis() >= hold_target_ms {
-                            let ev = CGEventCreate(std::ptr::null());
-                            if !ev.is_null() {
-                                let cur_pt = CGEventGetLocation(ev);
-                                CFRelease(ev);
-                                let dist = ((cur_pt.x - sp_start_pt.x).powi(2)
-                                    + (cur_pt.y - sp_start_pt.y).powi(2))
-                                .sqrt();
-                                if dist <= 6.0 {
-                                    sp_triggered_for_hold = true;
-                                    let handle_clone = app_handle.clone();
-                                    let _ = app_handle.run_on_main_thread(move || {
-                                        if let Some(win) = handle_clone.get_webview_window("main") {
-                                            let clip = read_macos_clipboard_text();
-                                            let payload = serde_json::json!({
-                                                "clipboardText": clip
-                                            });
-                                            let _ = win.unminimize();
-                                            restore_main_window_alpha_and_seq(&win);
-                                            summon_macos_overlay_on_current_space_and_screen(&win);
-                                            let _ = win.eval(&format!(
-                                                "window.__omniboxOpenSuperPanel && window.__omniboxOpenSuperPanel({})",
-                                                payload
-                                            ));
-                                        }
-                                    });
-                                } else {
-                                    sp_triggered_for_hold = true;
-                                }
-                            }
-                        }
-                    }
-                    prev_sp_btn_down = sp_btn_down;
-                } else {
-                    prev_sp_btn_down = false;
-                }
-
-                // 0. Native Escape (kVK_Escape = 53) handler when OmniBox window is visible
-                if !is_capturing
-                    && !is_stealth_hiding
-                    && esc_down
-                    && !prev_esc_down
-                    && !cmd_down
-                    && !opt_down
-                    && !ctrl_down
-                {
-                    let handle_clone = app_handle.clone();
-                    let _ = app_handle.run_on_main_thread(move || {
-                        if let Some(win) = handle_clone.get_webview_window("main") {
-                            if win.is_visible().unwrap_or(false) {
-                                let _ = win.eval(
-                                    "window.__omniboxNativeEscape && window.__omniboxNativeEscape()",
-                                );
-                            }
-                        }
-                    });
-                }
-                prev_esc_down = esc_down;
-
-                // 1. Check Option+Space (always active fallback) + Any Configured Custom Hotkey
-                let configured = hotkey_ref
-                    .lock()
-                    .map(|s| s.clone())
-                    .unwrap_or_else(|_| "Option + Space".to_string());
-
-                let opt_space_now =
-                    space_down && opt_down && !cmd_down && !ctrl_down && !shift_down;
-                let (custom_match_now, _) = check_custom_hotkey_pressed(
-                    &configured,
-                    cmd_down,
-                    opt_down,
-                    ctrl_down,
-                    shift_down,
-                );
-
-                if ((opt_space_now && !prev_opt_space_down)
-                    || (custom_match_now && !prev_custom_key_down))
-                    && last_trigger_at.elapsed() > Duration::from_millis(250)
-                {
-                    last_trigger_at = Instant::now();
-                    cmd_tainted = true;
-                    let handle_clone = app_handle.clone();
-                    let _ = app_handle.run_on_main_thread(move || {
-                        toggle_launcher_window(&handle_clone);
-                    });
-                }
-                prev_opt_space_down = opt_space_now;
-                prev_custom_key_down = custom_match_now;
-
-                // 2. Check Double Command (⌘⌘) tap
-                if cmd_down && !prev_cmd_down {
-                    cmd_press_start = Instant::now();
-                    cmd_start_key_counter = key_counter;
-                    cmd_tainted = opt_down || ctrl_down || shift_down || space_down;
-                } else if cmd_down {
-                    if opt_down
-                        || ctrl_down
-                        || shift_down
-                        || space_down
-                        || key_counter != cmd_start_key_counter
-                    {
-                        cmd_tainted = true;
-                    }
-                } else if !cmd_down && prev_cmd_down {
-                    let held_ms = cmd_press_start.elapsed().as_millis();
-                    if !cmd_tainted && (4..=380).contains(&held_ms) {
-                        if let Some(prev_release) = last_clean_cmd_release {
-                            if prev_release.elapsed() <= Duration::from_millis(420)
-                                && last_trigger_at.elapsed() > Duration::from_millis(220)
-                            {
-                                last_clean_cmd_release = None;
-                                last_trigger_at = Instant::now();
-                                let handle_clone = app_handle.clone();
-                                let _ = app_handle.run_on_main_thread(move || {
-                                    toggle_launcher_window(&handle_clone);
-                                });
-                            } else {
-                                last_clean_cmd_release = Some(Instant::now());
-                            }
+        // 2. If the WebView Workbench window (`main`) is currently visible & focused on the active Space, hide it!
+        if let Some(win) = app_handle.get_webview_window("main") {
+            let raw_vis =
+                win.is_visible().unwrap_or(false) && !MAIN_IS_STEALTH_HIDING.load(Ordering::Relaxed);
+            if raw_vis {
+                let focused = win.is_focused().unwrap_or(false);
+                let on_active_space = win
+                    .ns_window()
+                    .ok()
+                    .map(|ns_win| {
+                        if ns_win.is_null() {
+                            true
                         } else {
-                            last_clean_cmd_release = Some(Instant::now());
+                            unsafe {
+                                use std::ffi::c_void;
+                                let send_bool: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8 =
+                                    std::mem::transmute(objc_msgSend as *const ());
+                                let sel_on_space =
+                                    sel_registerName(b"isOnActiveSpace\0".as_ptr() as _);
+                                send_bool(ns_win, sel_on_space) != 0
+                            }
                         }
-                    } else {
-                        last_clean_cmd_release = None;
-                    }
+                    })
+                    .unwrap_or(true);
+
+                let (cur_display_id, _, _) = get_mouse_display_bounds();
+                let last_display_id = LAST_ACTIVE_DISPLAY_ID.load(Ordering::Relaxed);
+                let on_same_display = last_display_id == 0 || cur_display_id == last_display_id;
+
+                if focused && on_active_space && on_same_display {
+                    stealth_hide_main_window(app_handle);
+                    return;
+                } else {
+                    // Workbench is open on another Space/display or unfocused -> bring it right to the user!
+                    reveal_main_window_cleanly(app_handle);
+                    return;
                 }
-                prev_cmd_down = cmd_down;
             }
         }
-    });
+
+        // 3. Summoning from hidden state:
+        //    Check 5-minute active workbench tool continuity (e.g. user was inside DiffViewer / JsonStudio / PortStudio)
+        if WORKBENCH_HAS_ACTIVE_TOOL.load(Ordering::Relaxed) {
+            let now = now_unix_ms();
+            let last_hidden = LAST_WINDOW_HIDDEN_AT_MS.load(Ordering::Relaxed);
+            let hidden_ms_ago = if last_hidden == 0 {
+                999_999_999
+            } else {
+                now.saturating_sub(last_hidden)
+            };
+
+            if hidden_ms_ago < 300_000 {
+                native_bridge::hide_native_launcher_panel();
+                reveal_main_window_cleanly(app_handle);
+                return;
+            } else {
+                // Tool session expired (>= 5 minutes idle): reset & release WebView plugin DOM asynchronously,
+                // while instantly popping up the 2ms Native AppKit Search Panel!
+                WORKBENCH_HAS_ACTIVE_TOOL.store(false, Ordering::Relaxed);
+                MAIN_HIDDEN_CLEAN_IDLE.store(true, Ordering::Relaxed);
+                if let Some(win) = app_handle.get_webview_window("main") {
+                    let _ = win.eval(
+                        "window.__omniboxReleaseIdleWorkbench && window.__omniboxReleaseIdleWorkbench()",
+                    );
+                }
+            }
+        }
+
+        // 4. Default hot-path (90%+ of invocations): Sub-2ms pure native AppKit search panel wakeup!
+        native_bridge::show_native_launcher_panel(None, false);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(win) = app_handle.get_webview_window("main") {
+            if win.is_visible().unwrap_or(false) && win.is_focused().unwrap_or(false) {
+                stealth_hide_main_window(app_handle);
+            } else {
+                reveal_main_window_cleanly(app_handle);
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -2673,6 +2644,10 @@ fn reveal_in_finder(
             .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+pub(crate) fn execute_system_command_internal(cmd_id: String) -> Result<String, String> {
+    execute_system_command(cmd_id)
 }
 
 #[tauri::command]
@@ -2799,10 +2774,22 @@ fn kv_storage_put(
     plugin_id: String,
     doc_id: String,
     data_json: String,
+    app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    db.kv_put(&plugin_id, &doc_id, &data_json)
+    let res = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.kv_put(&plugin_id, &doc_id, &data_json)
+    }?;
+    #[cfg(target_os = "macos")]
+    if plugin_id == "system" && doc_id == "user-settings" {
+        native_bridge::sync_native_launcher_settings(&app_handle);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app_handle;
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -3951,7 +3938,15 @@ fn resolve_port_process_identity(
 
 #[tauri::command]
 async fn scan_listening_ports(include_udp: Option<bool>) -> Result<Vec<PortListenEntry>, String> {
-    tauri::async_runtime::spawn_blocking(move || -> Result<Vec<PortListenEntry>, String> {
+    let udp = include_udp.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || scan_listening_ports_sync(udp))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+pub(crate) fn scan_listening_ports_sync(include_udp_flag: bool) -> Result<Vec<PortListenEntry>, String> {
+    let include_udp = Some(include_udp_flag);
+    {
         use std::collections::{BTreeSet, HashMap};
 
         #[derive(Clone)]
@@ -4235,16 +4230,13 @@ async fn scan_listening_ports(include_udp: Option<bool>) -> Result<Vec<PortListe
         });
 
         Ok(result)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    }
 }
 
-#[tauri::command]
-async fn kill_port_process(
+pub(crate) fn kill_port_process_sync(
     pid: u32,
     force: bool,
-    use_admin: Option<bool>,
+    use_admin_flag: bool,
 ) -> Result<String, String> {
     if pid <= 1 {
         return Err("系统内核/初始化进程 (PID <= 1) 受保护，禁止终止".to_string());
@@ -4252,8 +4244,8 @@ async fn kill_port_process(
     if pid == std::process::id() {
         return Err("不能终止 OmniBox 自身运行进程".to_string());
     }
-
-    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+    let use_admin = Some(use_admin_flag);
+    {
         let sig_flag = if force { "-9" } else { "-15" };
         let sig_name = if force {
             "SIGKILL (-9 强制终止)"
@@ -4303,9 +4295,19 @@ async fn kill_port_process(
 
         std::thread::sleep(Duration::from_millis(140));
         Ok(format!("已向进程 (PID {}) 发送 {} 信号", pid, sig_name))
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    }
+}
+
+#[tauri::command]
+async fn kill_port_process(
+    pid: u32,
+    force: bool,
+    use_admin: Option<bool>,
+) -> Result<String, String> {
+    let admin = use_admin.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || kill_port_process_sync(pid, force, admin))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -4993,18 +4995,15 @@ async fn ai_fetch_models(
 }
 
 fn summon_and_open_plugin_in_main(app_handle: &AppHandle, plugin_id: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        open_workbench_entry(app_handle, Some(plugin_id), None, None, None);
+    }
+    #[cfg(not(target_os = "macos"))]
     if let Some(win) = app_handle.get_webview_window("main") {
         let _ = win.unminimize();
-        #[cfg(target_os = "macos")]
-        {
-            restore_main_window_alpha_and_seq(&win);
-            summon_macos_overlay_on_current_space_and_screen(&win);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = win.show();
-            let _ = win.set_focus();
-        }
+        let _ = win.show();
+        let _ = win.set_focus();
         let script = format!(
             "window.__omniboxOpenPlugin ? window.__omniboxOpenPlugin('{}') : null",
             plugin_id
@@ -5029,6 +5028,10 @@ fn update_saved_user_setting_bool(app_handle: &AppHandle, field: &str, value: bo
                 }
             }
         }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        native_bridge::sync_native_launcher_settings(app_handle);
     }
     if let Some(win) = app_handle.get_webview_window("main") {
         let payload = serde_json::json!({
@@ -5262,18 +5265,15 @@ fn setup_system_tray(
                     toggle_launcher_window(app_handle);
                 }
                 "tray_open_super_panel" => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        open_super_panel_in_workbench(app_handle);
+                    }
+                    #[cfg(not(target_os = "macos"))]
                     if let Some(win) = app_handle.get_webview_window("main") {
-                        #[cfg(target_os = "macos")]
-                        let clip = read_macos_clipboard_text();
-                        #[cfg(not(target_os = "macos"))]
-                        let clip = String::new();
-                        let payload = serde_json::json!({ "clipboardText": clip });
+                        let payload = serde_json::json!({ "clipboardText": "" });
                         let _ = win.unminimize();
-                        #[cfg(target_os = "macos")]
-                        {
-                            restore_main_window_alpha_and_seq(&win);
-                            summon_macos_overlay_on_current_space_and_screen(&win);
-                        }
+                        let _ = win.show();
                         let _ = win.eval(&format!(
                             "window.__omniboxOpenSuperPanel && window.__omniboxOpenSuperPanel({})",
                             payload
@@ -5470,6 +5470,31 @@ fn main() {
     };
     let initial_items = build_core_items(&sys_apps);
 
+    // One-time migration: switch saved globalHotkey to `Option + Space` for kernel-level RegisterEventHotKey
+    if db
+        .kv_get("system", "migrated-hotkey-opt-space-v1")
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        let mut settings_obj = db
+            .kv_get("system", "user-settings")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(map) = settings_obj.as_object_mut() {
+            map.insert(
+                "globalHotkey".to_string(),
+                serde_json::Value::String("Option + Space".to_string()),
+            );
+            if let Ok(serialized) = serde_json::to_string(&settings_obj) {
+                let _ = db.kv_put("system", "user-settings", &serialized);
+            }
+        }
+        let _ = db.kv_put("system", "migrated-hotkey-opt-space-v1", "1");
+    }
+
     // Load saved settings from SQLite if present
     let saved_settings_json = db
         .kv_get("system", "user-settings")
@@ -5524,7 +5549,7 @@ fn main() {
     }
 
     let hotkey_arc = Arc::new(Mutex::new(initial_hotkey.clone()));
-    let hotkey_for_setup = hotkey_arc.clone();
+    let initial_hotkey_for_setup = initial_hotkey.clone();
 
     let app = tauri::Builder::default()
         .manage(AppState {
@@ -5536,9 +5561,11 @@ fn main() {
             tray_handles: Mutex::new(None),
         })
         .setup(move |app| {
+            let _ = GLOBAL_APP_HANDLE.set(app.handle().clone());
+
             let _ = setup_system_tray(
                 app,
-                &initial_hotkey,
+                &initial_hotkey_for_setup,
                 initial_launch_at_login,
                 initial_hide_on_blur,
                 initial_super_panel,
@@ -5549,17 +5576,26 @@ fn main() {
                 let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
                 ensure_macos_accessory_policy();
                 apply_macos_application_icon();
+
+                // Configure hidden WebView workbench window (`main`) in background without showing it
                 if let Some(win) = app.get_webview_window("main") {
                     if let Ok(ns_win) = win.ns_window() {
                         configure_nswindow_overlay_props(ns_win);
-                        place_nswindow_on_active_mouse_screen(ns_win, true);
-                        if is_silent_launch {
-                            hide_nswindow_native(ns_win);
-                            let _ = win.hide();
-                        }
+                        hide_nswindow_native(ns_win);
                     }
+                    let _ = win.hide();
                 }
-                spawn_macos_global_hotkey_listener(app.handle().clone(), hotkey_for_setup);
+
+                // Initialize pure native macOS AppKit Launcher Core + App Nap exemption + Carbon RegisterEventHotKey!
+                unsafe {
+                    native_bridge::omnibox_macos_init_native_core();
+                }
+                native_bridge::sync_native_launcher_settings(app.handle());
+                native_bridge::register_global_hotkey_macos(&initial_hotkey_for_setup);
+
+                if !is_silent_launch {
+                    native_bridge::show_native_launcher_panel(None, false);
+                }
             }
 
             // Background incremental refresh of macOS system applications when cold-started from SQLite snapshot
@@ -5607,6 +5643,9 @@ fn main() {
             set_window_always_on_top,
             sync_native_preferences,
             mark_main_hidden_clean_state,
+            eval_quick_math,
+            return_to_native_launcher,
+            summon_workbench_for_plugin,
             record_item_usage,
             launch_system_app,
             reveal_in_finder,
@@ -5651,7 +5690,7 @@ fn main() {
             tauri::RunEvent::Reopen { .. } => {
                 let brought_detached = bring_all_detached_windows_to_front(app_handle, true);
                 if !brought_detached {
-                    reveal_main_window_cleanly(app_handle);
+                    toggle_launcher_window(app_handle);
                 }
             }
             tauri::RunEvent::ExitRequested { api, .. } => {
